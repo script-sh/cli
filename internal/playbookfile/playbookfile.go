@@ -14,7 +14,8 @@ import (
 
 type Playbook struct {
 	Title    string           `json:"title" yaml:"title"`
-	OSTarget string           `json:"os_target" yaml:"os_target"`
+	Targets  []string         `json:"targets,omitempty" yaml:"targets,omitempty"`
+	OSTarget string           `json:"os_target,omitempty" yaml:"os_target,omitempty"`
 	Context  map[string]any   `json:"context,omitempty" yaml:"context,omitempty"`
 	Steps    []map[string]any `json:"steps" yaml:"steps"`
 }
@@ -47,6 +48,9 @@ func Parse(data []byte, extension string) (Playbook, error) {
 	}
 	if len(playbook.Steps) == 0 {
 		return Playbook{}, errors.New("the playbook file has no steps")
+	}
+	if len(playbook.Targets) > 0 && playbook.OSTarget != "" {
+		return Playbook{}, errors.New("the playbook file names targets and os_target; keep targets")
 	}
 	return playbook, nil
 }
@@ -81,10 +85,11 @@ func (p Playbook) CreateRequest(workspace string) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if p.Title == "" || p.OSTarget == "" {
-		return nil, errors.New("a new playbook needs a title and an os_target")
+	if p.Title == "" {
+		return nil, errors.New("a new playbook needs a title")
 	}
-	body := map[string]any{"title": p.Title, "os_target": p.OSTarget, "steps": steps}
+	body := map[string]any{"title": p.Title, "steps": steps}
+	p.addTargets(body)
 	if p.Context != nil {
 		body["context"] = p.Context
 	}
@@ -100,11 +105,18 @@ func (p Playbook) VersionRequest() (map[string]any, error) {
 		return nil, err
 	}
 	body := map[string]any{"steps": steps}
-	if p.OSTarget != "" {
-		body["os_target"] = p.OSTarget
-	}
+	p.addTargets(body)
 	if p.Context != nil {
 		body["context"] = p.Context
 	}
 	return body, nil
+}
+
+func (p Playbook) addTargets(body map[string]any) {
+	switch {
+	case len(p.Targets) > 0:
+		body["targets"] = p.Targets
+	case p.OSTarget != "":
+		body["targets"] = []string{p.OSTarget}
+	}
 }

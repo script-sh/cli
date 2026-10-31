@@ -75,9 +75,9 @@ func listCommand(a *app) *cobra.Command {
 				return a.printJSON(raw)
 			}
 			table := tabwriter.NewWriter(a.out, 0, 0, 2, ' ', 0)
-			fmt.Fprintln(table, "ID\tTITLE\tOS\tVERSION\tACCESS\tUPDATED")
+			fmt.Fprintln(table, "ID\tTITLE\tRUNS ON\tVERSION\tACCESS\tUPDATED")
 			for _, p := range page.Items {
-				fmt.Fprintf(table, "%s\t%s\t%s\tv%d\t%s\t%s\n", p.ID, p.Title, p.CurrentVersion.OSTarget,
+				fmt.Fprintf(table, "%s\t%s\t%s\tv%d\t%s\t%s\n", p.ID, p.Title, runsOn(p.CurrentVersion.Targets),
 					p.CurrentVersion.VersionNumber, p.Visibility, p.UpdatedAt.Local().Format("2006-01-02 15:04"))
 			}
 			if err := table.Flush(); err != nil {
@@ -98,6 +98,13 @@ func listCommand(a *app) *cobra.Command {
 	return command
 }
 
+func runsOn(targets []string) string {
+	if len(targets) == 3 {
+		return "any linux"
+	}
+	return strings.Join(targets, ",")
+}
+
 func publishCommand(a *app) *cobra.Command {
 	var to, workspace string
 	command := &cobra.Command{
@@ -108,8 +115,8 @@ func publishCommand(a *app) *cobra.Command {
 The file is YAML or JSON:
 
   title: Web server
-  os_target: debian
-  context: {run_as: root}
+  targets: [ubuntu, debian]
+  context: {umask: "0022"}
   steps:
     - module: package
       name: nginx
@@ -118,7 +125,10 @@ The file is YAML or JSON:
       state: started
       enabled: true
 
-A step is the payload alone, as above, or {payload, context} as the API takes it.`,
+A step is the payload alone, as above, or {payload, context} as the API takes it.
+Without targets the playbook runs on every supported Linux (ubuntu, debian,
+alpine); os_target: alpine is the shorthand for targets: [alpine]. A package
+whose name differs on Alpine carries names: {apk: build-base}.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			playbook, err := playbookfile.Read(args[0])
@@ -156,6 +166,7 @@ A step is the payload alone, as above, or {payload, context} as the API takes it
 			}
 			fmt.Fprintf(a.out, "Published version %d of playbook %s\n", version.VersionNumber, playbookID)
 			fmt.Fprintf(a.out, "  version  %s\n", version.ID)
+			fmt.Fprintf(a.out, "  runs on  %s\n", strings.Join(version.Targets, ", "))
 			fmt.Fprintf(a.out, "  run      scriptsh run %s -H <host>\n", playbookID)
 			fmt.Fprintf(a.out, "  pinned   %s/pull/%s\n", client.Server, version.ID)
 			if !version.Pullable {
