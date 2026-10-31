@@ -1,0 +1,311 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"text/tabwriter"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/script-sh/cli/internal/agent"
+)
+
+type agentFlags struct {
+	playbooks  []string
+	tokenFile  string
+	stateDir   string
+	publicKey  string
+	envFile    string
+	interval   time.Duration
+	retryAfter time.Duration
+	checkEvery time.Duration
+	fixDrift   bool
+}
+
+func (f *agentFlags) bind(command *cobra.Command) {
+	flags := command.Flags()
+	flags.StringArrayVar(&f.playbooks, "playbook", nil, "a playbook id to follow (repeatable)")
+	flags.StringVar(&f.publicKey, "public-key", "", "the server's signing key, as the web app shows it (default: pinned on first start)")
+	flags.StringVar(&f.envFile, "env-file", "", "a file of NAME=value lines: the playbooks' variables")
+	flags.DurationVar(&f.interval, "interval", 5*time.Minute, "how often to ask for a new version")
+	flags.DurationVar(&f.retryAfter, "retry-after", time.Hour, "when to run a failed version again")
+	flags.DurationVar(&f.checkEvery, "check-every", 0, "check for drift this often (default off)")
+	flags.BoolVar(&f.fixDrift, "fix-drift", false, "apply the version again when a check finds drift")
+}
+
+func (f *agentFlags) variables() ([]agent.Variable, error) {
+	if f.envFile == "" {
+		return nil, nil
+	}
+	read, err := readEnvFile(f.envFile)
+	if err != nil {
+		return nil, err
+	}
+	variables := make([]agent.Variable, len(read))
+	for i, v := range read {
+		variables[i] = agent.Variable{Name: v.Name, Value: v.Value}
+	}
+	return variables, nil
+}
+
+func machineToken(file string) (string, error) {
+	if file != "" {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimSpace(string(data)), nil
+	}
+	if token := os.Getenv("SCRIPTSH_TOKEN"); token != "" {
+		return token, nil
+	}
+	return "", errors.New("no machine token: --token-file or SCRIPTSH_TOKEN")
+}
+
+func agentCommand(a *app) *cobra.Command {
+	command := &cobra.Command{
+		Use:   "agent",
+		Short: "Keep this server on its playbooks' latest versions",
+		Long: `Keep this server on its playbooks' latest versions.
+
+The agent asks for each playbook's latest version every --interval, verifies the
+signature, runs a new version with bash and reports the result to the playbook's
+Machines tab. It needs a machine token and the playbook's latest link turned on.
+
+  sudo scriptsh agent install --server https://api.example.com --playbook <id>
+  journalctl -u scriptsh-agent -f
+  sudo scriptsh agent status`,
+	}
+	command.AddCommand(agentRunCommand(a), agentInstallCommand(a), agentUninstallCommand(a), agentStatusCommand(a), agentPinCommand(a))
+	return command
+}
+
+func agentRunCommand(a *app) *cobra.Command {
+	var flags agentFlags
+	var once bool
+	command := &cobra.Command{
+		Use:   "run",
+		Short: "Run the agent in the foreground",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			token, err := machineToken(flags.tokenFile)
+			if err != nil {
+				return err
+			}
+			variables, err := flags.variables()
+			if err != nil {
+				return err
+			}
+			client, err := a.client()
+			if err != nil {
+				return err
+			}
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			follower, release, err := agent.Open(ctx, agent.Config{
+				Server:     client.Server,
+				Token:      token,
+				Playbooks:  flags.playbooks,
+				Interval:   flags.interval,
+				RetryAfter: flags.retryAfter,
+				CheckEvery: flags.checkEvery,
+				FixDrift:   flags.fixDrift,
+				StateDir:   flags.stateDir,
+				PublicKey:  flags.publicKey,
+				Variables:  variables,
+				Log:        a.errOut,
+			})
+			if err != nil {
+				return err
+			}
+			defer release()
+			if once {
+				if err := follower.Pass(ctx); err != nil {
+					fmt.Fprintln(a.errOut, err)
+					return ExitCode(1)
+				}
+				return nil
+			}
+			fmt.Fprintf(a.errOut, "following %d playbook(s) on %s every %s\n", len(flags.playbooks), client.Server, flags.interval)
+			follower.Loop(ctx)
+			fmt.Fprintln(a.errOut, "stopped")
+			return nil
+		},
+	}
+	flags.bind(command)
+	command.Flags().StringVar(&flags.tokenFile, "token-file", "", "a file holding the machine token (default: SCRIPTSH_TOKEN)")
+	command.Flags().StringVar(&flags.stateDir, "state-dir", "/var/lib/scriptsh", "where the agent keeps its state")
+	command.Flags().BoolVar(&once, "once", false, "one pass over the playbooks, then exit")
+	return command
+}
+
+func agentInstallCommand(a *app) *cobra.Command {
+	var flags agentFlags
+	var root string
+	command := &cobra.Command{
+		Use:   "install",
+		Short: "Install the agent as a systemd service (root)",
+		Long: `Install the agent as a systemd service (root).
+
+Copies this binary to /usr/local/bin/scriptsh, writes the machine token (from
+SCRIPTSH_TOKEN or a prompt) to /etc/scriptsh/agent.token, the --env-file to
+/etc/scriptsh/agent.env, and the unit scriptsh-agent.service, then enables and
+starts it.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			client, err := a.client()
+			if err != nil {
+				return err
+			}
+			token := os.Getenv("SCRIPTSH_TOKEN")
+			if token == "" {
+				if token, err = a.secret("Machine token (ssmt_…): "); err != nil {
+					return err
+				}
+			}
+			binary, err := os.Executable()
+			if err != nil {
+				return err
+			}
+			if binary, err = filepath.EvalSymlinks(binary); err != nil {
+				return err
+			}
+			paths, err := agent.Install{
+				Root:       root,
+				Binary:     binary,
+				Server:     client.Server,
+				Token:      strings.TrimSpace(token),
+				Playbooks:  flags.playbooks,
+				PublicKey:  flags.publicKey,
+				EnvFile:    flags.envFile,
+				Interval:   flags.interval,
+				RetryAfter: flags.retryAfter,
+				CheckEvery: flags.checkEvery,
+				FixDrift:   flags.fixDrift,
+			}.Apply()
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(a.out, "Installed %s following %d playbook(s) on %s.\n  logs    journalctl -u scriptsh-agent -f\n  status  sudo scriptsh agent status\n", paths.Unit, len(flags.playbooks), client.Server)
+			return nil
+		},
+	}
+	flags.bind(command)
+	command.Flags().StringVar(&root, "root", "/", "install under this directory instead of / (no systemctl)")
+	_ = command.Flags().MarkHidden("root")
+	return command
+}
+
+func agentUninstallCommand(a *app) *cobra.Command {
+	var root string
+	command := &cobra.Command{
+		Use:   "uninstall",
+		Short: "Stop and remove the systemd service and its token (the state is kept)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := agent.Uninstall(root); err != nil {
+				return err
+			}
+			fmt.Fprintln(a.out, "Removed scriptsh-agent.service and /etc/scriptsh; /var/lib/scriptsh is kept.")
+			return nil
+		},
+	}
+	command.Flags().StringVar(&root, "root", "/", "")
+	_ = command.Flags().MarkHidden("root")
+	return command
+}
+
+func ago(at time.Time) string {
+	if at.IsZero() {
+		return "-"
+	}
+	return time.Since(at).Round(time.Second).String() + " ago"
+}
+
+func agentStatusCommand(a *app) *cobra.Command {
+	var stateDir string
+	command := &cobra.Command{
+		Use:   "status",
+		Short: "Show what the agent applied and when",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			state, err := agent.ReadState(stateDir)
+			if err != nil {
+				return err
+			}
+			if state.Server == "" {
+				fmt.Fprintf(a.out, "No agent state in %s.\n", stateDir)
+				return nil
+			}
+			fmt.Fprintf(a.out, "%s\n\n", state.Server)
+			table := tabwriter.NewWriter(a.out, 0, 0, 2, ' ', 0)
+			fmt.Fprintln(table, "PLAYBOOK\tVERSION\tRESULT\tRAN\tCHECK\tSEEN\tPROBLEM")
+			for id, f := range state.Playbooks {
+				version := f.Version
+				if version == "" {
+					version = "-"
+				}
+				check := f.Check
+				if check == "" {
+					check = "-"
+				}
+				fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", id, version, orDash(f.Result), ago(f.RanAt), check, ago(f.SeenAt), f.Problem)
+			}
+			return table.Flush()
+		},
+	}
+	command.Flags().StringVar(&stateDir, "state-dir", "/var/lib/scriptsh", "the agent's state directory")
+	return command
+}
+
+func orDash(value string) string {
+	if value == "" {
+		return "-"
+	}
+	return value
+}
+
+func agentPinCommand(a *app) *cobra.Command {
+	var stateDir string
+	var replace bool
+	command := &cobra.Command{
+		Use:   "pin",
+		Short: "Pin the server's current signing key into the agent's state",
+		Long: `Pin the server's current signing key into the agent's state.
+
+Stop the agent first (systemctl stop scriptsh-agent). Check the new key id out of
+band: replacing a key is exactly what a forged server would ask for.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if !replace {
+				return errors.New("pass --replace to replace the pinned key")
+			}
+			client, err := a.client()
+			if err != nil {
+				return err
+			}
+			served, err := client.SigningKey(cmd.Context())
+			if err != nil {
+				return err
+			}
+			if !served.Enabled || served.PublicKey == nil {
+				return errors.New("this server does not sign scripts")
+			}
+			if err := agent.ReplaceKey(stateDir, client.Server, *served.PublicKey); err != nil {
+				return err
+			}
+			fmt.Fprintf(a.out, "Pinned key %s for the agent in %s.\n", *served.KeyID, stateDir)
+			return nil
+		},
+	}
+	command.Flags().StringVar(&stateDir, "state-dir", "/var/lib/scriptsh", "the agent's state directory")
+	command.Flags().BoolVar(&replace, "replace", false, "replace the key that is pinned")
+	return command
+}

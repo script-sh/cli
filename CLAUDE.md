@@ -2,7 +2,7 @@
 
 `scriptsh`, the command-line client of script.sh. The API it talks to and every contract it relies
 on live in `script-sh/monolith` (`docs/`, `docs/openapi.json`); what this repository decides is in
-`docs/CLI_SPEC.md` (C, V, R, A decisions). Read the spec before changing behaviour, and change the
+`docs/CLI_SPEC.md` (C, V, R, A decisions; G for the agent). Read the spec before changing behaviour, and change the
 spec with it.
 
 ## Commands
