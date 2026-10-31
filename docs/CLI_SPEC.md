@@ -1,6 +1,6 @@
 # scriptsh — the command-line client
 
-**Written:** 2026-10-31. **Status:** phase 1 built 2026-10-31; phase 2 planned.
+**Written:** 2026-10-31. **Status:** phase 1 built 2026-10-31; phase 2 built 2026-11-01.
 **Builds on** (all in `script-sh/monolith/docs/`): `FRONTEND_INTEGRATION.md` (sessions, the
 refresh body fallback), `ACCESS_TOKENS_SPEC.md` (T1–T9), `MACHINES_SPEC.md` (M1–M17),
 `SIGNED_SCRIPTS_SPEC.md` (S1–S10), `RUN_REPORT_SPEC.md`, `RUN_HISTORY_SPEC.md` (H1–H10),
@@ -81,25 +81,47 @@ One static Go binary: nothing to install on the servers it runs against beyond `
 - Every run of one person reports under their one pull token, so the Machines tab shows the hosts
   as one identity. Telling hosts apart needs a per-host identity (phase 2's machine tokens).
 
-## Phase 2 — `scriptsh agent` (planned, not built)
+## Phase 2 — `scriptsh agent`
 
-A daemon on the server itself that keeps it on a playbook's latest version:
+A daemon on the server itself that keeps it on a playbook's latest version: publish a version in
+the web app, and every server following the playbook applies it within one interval.
 
-- `scriptsh agent --playbook <id> [--playbook <id>]…` with a machine token (`SCRIPTSH_TOKEN` or
-  `--token-file`, never a person's session). It polls `/pull/<playbook id>` (the latest link) every
-  `--interval` (default 5 min, ±10 % jitter) with `If-None-Match`; a `304` costs nothing and is
-  audited as cached (M11).
-- On a new ETag: fetch the signature, verify (V1–V3; the key is pinned in the agent's state on
-  first start), run the script locally with `bash`, `SCRIPTSH_REPORT` on, so the Machines tab
-  shows the version and the result. A failed run is retried only when the version changes again,
-  or after `--retry-after`.
-- Optional `--check-every 1h`: a check run (`SCRIPTSH_CHECK=1`) between versions, reporting drift
-  (D5, D6), and `--fix-drift` to apply when it finds some.
-- State in `/var/lib/scriptsh/agent.json` (last ETag, version, result per playbook), one run at a
-  time per playbook, logs to the journal. `scriptsh agent install` writes and enables a systemd
-  unit with the token in a `0600` file.
-- Out of scope for the agent: pushing from the server (a webhook or a long poll - polling with a
-  304 is cheap and needs no new endpoint), rolling updates across a fleet.
+| # | Decision | Reason |
+|---|---|---|
+| **G1** | `scriptsh agent run --playbook <id>…` follows each playbook's **latest link**, `/pull/<playbook id>`, with a **machine token** only: `--token-file` or `SCRIPTSH_TOKEN`, never a session. The latest link must be on; a `404` is logged with that hint and retried | A server is not a person (M1-M6). A machine token has no API access, so the API cannot resolve the version for it (R1a) |
+| **G2** | Every `--interval` (default 5 min, ±10 % jitter) a `GET` with `If-None-Match` of the last ETag. A `304` changes nothing - and is audited as a cached pull, which is how the Machines tab knows the server is alive (M11) | The cheapest question the API already answers; no new endpoint. Jitter keeps a fleet started together from polling in lockstep |
+| **G3** | On a `200`: fetch the signature, verify it against **those bytes** with the agent's pinned key, and only then run. A failed verification runs nothing, keeps the old ETag, and is retried on the next tick. Fetching the script first is safe here because a latest link is never a one-time link; a version published between the two requests fails verification (S9) and the next tick settles it | V1-V2. Polling the signature instead would leave the Machines tab blind to a live agent |
+| **G4** | The key is `--public-key` (the line the web app shows), or pinned **on first start** into the state; a different key later stops the agent from running anything until the state's key is replaced (`scriptsh agent pin --replace`) | V3. On a fleet, passing the key at install time removes trust-on-first-use entirely |
+| **G5** | The script runs as `bash -s` with the script on stdin, the environment the agent's plus `--env-file` (the playbook's required variables), and always `SCRIPTSH_REPORT=<server>` and `SCRIPTSH_TOKEN=<machine token>` | The report is what puts the version and the result on the Machines tab (H7, M14). Secrets for `${NAME}` placeholders stay on the server they are for |
+| **G6** | **One run at a time on the machine**, whatever the number of playbooks; polls stay concurrent | Two playbooks running `apt-get` at once fight over the dpkg lock |
+| **G7** | A failed run is **not** retried for the same ETag until `--retry-after` (default 1 h); a new version is run at once | A broken version must not hammer the server every five minutes, and must not stop the next version from fixing it |
+| **G8** | `--check-every <duration>` (off by default): when the last run of the current version succeeded and that long has passed, the stored, re-verified script runs with `SCRIPTSH_CHECK=1`; `drift` is reported (D5, D6). `--fix-drift` then runs it for real | Drift between versions is what a daemon can see and a one-shot run cannot. Fixing is a choice: a hand edit may be a deliberate hotfix |
+| **G9** | State in `--state-dir` (default `/var/lib/scriptsh`): `agent.json` (server, pinned key, per playbook: ETag, version, sha256, result, times), the last verified script and signature per playbook, the last 20 run logs per playbook. Written atomically, `0700`/`0600`. An exclusive non-blocking `flock` on `agent.lock`: a second agent on the same state refuses to start | The script that a check re-runs must be the one that was verified, and two agents would run everything twice |
+| **G10** | Logs go to stdout/stderr, one line per event with the playbook id, so the journal has them; each run's whole output goes to its log file | `journalctl -u scriptsh-agent` is where an operator looks |
+| **G11** | `SIGTERM`/`SIGINT` stop polling at once; a running script is allowed to finish (the unit gives it 15 minutes) | Killing a half-applied step is worse than a slow stop (R8) |
+| **G12** | `scriptsh agent install --playbook <id>… [--public-key …] [--env-file …]` (root): the token from `SCRIPTSH_TOKEN` or a prompt into `/etc/scriptsh/agent.token` (`0600`), a copy of `--env-file` into `/etc/scriptsh/agent.env`, a unit `/etc/systemd/system/scriptsh-agent.service` running this binary's absolute path as root, then `systemctl daemon-reload` and `enable --now`. `agent uninstall` stops and removes the unit and `/etc/scriptsh` (state is kept). `agent status` prints the state | One command per server; the token is never in the unit file, which is world-readable |
+| **G13** | `--once`: one pass over the playbooks (poll, run, check if due), then exit with `0`, or `1` if anything failed | cron, CI and tests |
+
+### As built (phase 2)
+
+- `internal/agent`: `Open` takes the state lock, loads the state and pins the key; `Pass` is one
+  tick per playbook (concurrent), `Loop` repeats it with jitter. Each tick works on a copy of its
+  playbook's entry and commits it under a mutex, so concurrent ticks never race on the state; runs
+  go through one machine-wide mutex (G6).
+- Verified live: the agent in a Debian container with a scoped machine token applied the current
+  version, then a version published from the host within one interval, then a check found the hand
+  edit as drift at step 2 and left the file alone; the Machines tab shows the container as its own
+  `machine` row with version 3 and `drift`. `SIGTERM` stopped it cleanly. `agent install` into a
+  scratch root wrote the unit (accepted by `systemd-analyze verify`), the token and the env file
+  `0600`. A live `systemctl enable` was not run here (no root on the development machine).
+- Mutation-checked: the retry wait, the machine-wide run lock, the check interval, `--fix-drift`,
+  replacing a pinned key, storing the ETag only after a verified run, the exclusive state lock.
+- A check that keeps finding the same drift reports it on every check, so `run.drift` notifies
+  each time; `--check-every` sets how often.
+
+Out of scope for the agent: pushing from the server (a webhook or a long poll - a `304` is cheap
+and needs no new endpoint), rolling updates across a fleet, a per-host identity other than one
+machine token per server, Windows and non-systemd init systems (`agent run` itself works anywhere).
 
 ## Out of scope (phase 1)
 

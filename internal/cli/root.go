@@ -86,6 +86,7 @@ func Execute(args []string) int {
 		pullCommand(state),
 		runCommand(state),
 		keyCommand(state),
+		agentCommand(state),
 	)
 	root.SetArgs(args)
 	err = root.Execute()

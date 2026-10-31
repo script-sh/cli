@@ -21,6 +21,10 @@ scriptsh pull <version id> -o setup.sh                   # the verified script, 
   table. Exit code `0` all ok, `3` drift found, `1` anything failed.
 - The server's signing key is pinned on first use (`scriptsh key`); a different key later is
   refused until `scriptsh key pin --replace`.
+- `scriptsh agent` keeps a server on a playbook's latest version: `sudo scriptsh agent install
+  --server https://api.example.com --playbook <id> [--check-every 1h]` with a machine token. It
+  polls, verifies, applies new versions and reports to the Machines tab (`journalctl -u
+  scriptsh-agent`, `sudo scriptsh agent status`).
 - On a server or in CI, set `SCRIPTSH_TOKEN` to a machine token (`ssmt_…`) and skip `login`.
 
 The design and its decisions: [`docs/CLI_SPEC.md`](docs/CLI_SPEC.md).
