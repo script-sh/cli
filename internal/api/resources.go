@@ -29,7 +29,7 @@ type Workspace struct {
 type VersionSummary struct {
 	ID            string     `json:"id"`
 	VersionNumber int        `json:"version_number"`
-	OSTarget      string     `json:"os_target"`
+	Targets       []string   `json:"targets"`
 	StepCount     int        `json:"step_count"`
 	RevokedAt     *time.Time `json:"revoked_at"`
 	Pullable      bool       `json:"pullable"`
@@ -39,7 +39,7 @@ type PlaybookSummary struct {
 	ID                string         `json:"id"`
 	WorkspaceID       string         `json:"workspace_id"`
 	Title             string         `json:"title"`
-	DefaultOSTarget   string         `json:"default_os_target"`
+	DefaultTargets    []string       `json:"default_targets"`
 	Visibility        string         `json:"visibility"`
 	LatestLinkEnabled bool           `json:"latest_link_enabled"`
 	Tags              []string       `json:"tags"`
@@ -56,7 +56,7 @@ type Version struct {
 	ID                string   `json:"id"`
 	PlaybookID        string   `json:"playbook_id"`
 	VersionNumber     int      `json:"version_number"`
-	OSTarget          string   `json:"os_target"`
+	Targets           []string `json:"targets"`
 	Pullable          bool     `json:"pullable"`
 	RequiredVariables []string `json:"required_variables"`
 }
