@@ -1,0 +1,135 @@
+# scriptsh — the command-line client
+
+**Written:** 2026-10-31. **Status:** phase 1 built 2026-10-31; phase 2 planned.
+**Builds on** (all in `script-sh/monolith/docs/`): `FRONTEND_INTEGRATION.md` (sessions, the
+refresh body fallback), `ACCESS_TOKENS_SPEC.md` (T1–T9), `MACHINES_SPEC.md` (M1–M17),
+`SIGNED_SCRIPTS_SPEC.md` (S1–S10), `RUN_REPORT_SPEC.md`, `RUN_HISTORY_SPEC.md` (H1–H10),
+`DRIFT_SPEC.md` (D1–D7), `openapi.json`.
+
+The browser lets a person write a playbook and copy a `curl … | bash` line. That covers one
+server at a time, run by hand. `scriptsh` covers the rest:
+
+- **phase 1:** a playbook kept as a file in a repository, published from CI; one command that runs a
+  playbook on fifty servers at once over SSH, verifies the signature first, and says per server
+  where it stopped; the same in check mode for drift.
+- **phase 2:** `scriptsh agent`, a daemon on a server that follows a playbook's latest link and
+  applies a new version when one is published.
+
+One static Go binary: nothing to install on the servers it runs against beyond `bash` and `sshd`.
+
+## Decisions
+
+### Credentials
+
+| # | Decision | Reason |
+|---|---|---|
+| **C1** | `scriptsh login` signs in with **email and password**, or `--code` for an **emailed six-digit code** (`/auth/otp/*`); a `202` answer asks for the authenticator code (`/auth/mfa/verify`) | The code path is the only one an account created through GitHub or Google has: it has no password. Browser sign-in for the CLI (a device flow) needs a backend endpoint and is out of scope |
+| **C2** | The refresh token arrives only as the `refresh_token` cookie: the client reads it from `Set-Cookie` and later presents it in the **body** of `/auth/refresh` and `/auth/logout` (the body fallback that exists for a CLI) | The cookie is `Secure` and path-scoped; a cookie jar would drop it over `http://localhost` and buys nothing |
+| **C3** | Credentials live in `$XDG_CONFIG_HOME/scriptsh/credentials.json` (default `~/.config/scriptsh/`), created `0600` in a `0700` directory, holding the server, the refresh token, the access token with its expiry, and the pull token | Never in the config file a person may commit or paste |
+| **C4** | A refresh happens under an exclusive **`flock`** on `credentials.lock`, re-reading the file after the lock is taken: if another process already rotated, its token is used instead of refreshing again | Rotation retires the old refresh token, and replaying a retired one outside the 10-second grace revokes **every** session of the account. Two `scriptsh` processes refreshing at once must not do that |
+| **C5** | The access token is refreshed when it has less than 60 s left, and once more on a `401`; a refresh that is refused deletes the session from the file and says `run scriptsh login` | 15-minute access tokens; a CLI that dies with "401" teaches nothing |
+| **C6** | `/pull` takes no session (`ACCESS_TOKENS_SPEC.md` T3, T6), so `login` also creates a **personal access token** named `scriptsh on <hostname>` and keeps it as the pull token. `logout` revokes it, then ends the session | One sign-in is enough to run private playbooks; the pull audit then names the person (M12). Revoking on logout keeps the 20-token cap (T7) from filling up |
+| **C7** | `SCRIPTSH_TOKEN` in the environment (a `sspat_` or `ssmt_`) **overrides** the pull token, and is all `pull` and `run` need: no session | CI and servers carry a machine token, never a person's password. It is the same variable the compiled scripts read (H7) |
+| **C8** | The server is `--server`, else `SCRIPTSH_SERVER`, else the one stored at login, else `http://localhost:8000`. It is the API origin (`https://api.<domain>`), which also serves `/pull` (`DEPLOY_SPEC.md` P2) | One origin to name |
+
+### Signatures
+
+| # | Decision | Reason |
+|---|---|---|
+| **V1** | `pull` and `run` fetch the **signature first**, then the script (S8), and verify it with the **pinned key** before anything runs. A script that fails verification is never written or sent anywhere | The point of a signature is that nothing unverified executes |
+| **V2** | minisign, prehashed `ED` (Ed25519 over BLAKE2b-512), verified in-process, including the global signature over the trusted comment. The trusted comment must read `script.sh version=<id> sha256=<hex>`, and the sha256 of the bytes must equal it | S2, S4. Verifying in-process means no `minisign` on the machine; checking the hash ties the comment to the bytes |
+| **V3** | The key is pinned per server in `config.json` **on first use** (`/api/v1/signing-key`), printing its key id. A different key later is refused with both ids until `scriptsh key pin --replace` | S10: a rotation must be loud. Trust on first use is what `ssh` does and what the web panel asks a person to do by hand |
+| **V4** | `--no-verify` skips verification and says so on stderr; a server that does not sign (S6) is refused without it | A verifier must fail loudly; turning it off is a visible choice |
+
+### Running over SSH
+
+| # | Decision | Reason |
+|---|---|---|
+| **R1** | `scriptsh run <id> -H web1,web2 [-f hosts.txt]` fetches and verifies the script **once**, then runs it on every host with the system **`ssh`** binary: `ssh -o BatchMode=yes <host> -- bash -s` (`sudo -n bash -s` with `--sudo`), the script on stdin | The person's `~/.ssh/config` - aliases, ports, keys, `ProxyJump`, the agent - just works, and `known_hosts` is checked by `ssh` itself: an unknown host fails under `BatchMode` instead of being trusted silently. One fetch spends one use of a one-time link and needs no access to the platform from the servers |
+| **R1a** | `ID` is a version id or a playbook id. When signed in, a playbook id is resolved to its **current version** through the API first; otherwise it goes to `/pull/<playbook id>`, the latest link | The latest link is off by default, so a person's own playbook would `404` by its id; and resolving once fixes the version every host gets, where the latest link could change between two hosts (S9). A machine token has no API access, so a server needs the latest link on |
+| **R2** | Hosts: `-H` (comma-separated) and `-f` (one per line; `#` comments and blank lines ignored), deduplicated in order; `user@host` and `host:port` as `ssh` takes them (the port becomes `-p`) | Inventories are files in the same repository as the playbook |
+| **R3** | At most `-j N` hosts at once (default 10) | Fifty servers in the time of five, without opening fifty connections to one bastion |
+| **R4** | Variables (`-e NAME=value`, `--env-file`) and the switches below travel as `export NAME='value'` lines **ahead of the script on stdin**, never on the remote command line | A secret on the command line is in `ps` on the server and in its audit log |
+| **R5** | `--check` exports `SCRIPTSH_CHECK=1` (D1); `--report` exports `SCRIPTSH_REPORT=<server>` and, when a pull token is in use, `SCRIPTSH_TOKEN` so a private playbook's report is accepted (H7) | The script already knows how to do both; the CLI only switches them on. `--report` hands the pull token to every host, and the help says so |
+| **R6** | Each host's output is kept whole in `--log-dir` (default `./scriptsh-logs/<UTC timestamp>/<host>.log`); the terminal shows only the script's progress lines (`script.sh: …`, RR1–RR3) prefixed by the host, or everything with `-v` | Fifty interleaved outputs are unreadable; the progress lines already say where each server is |
+| **R7** | Per host the result is **ok**, **failed** (with the step and exit code from `stopped at step i of n (exit c)`), **clean** / **drift** (with the steps from `[i/n] would change`) in a check, or **unreachable** (`ssh` exited 255). A table at the end, then the exit code: `0` all ok or clean, `3` some drift and nothing worse, `1` anything failed or unreachable | The table answers "which ones and where"; the exit code is what a CI step branches on |
+| **R8** | `Ctrl-C` stops starting new hosts and lets the running ones finish; a second one kills them | Killing a half-applied step is worse than waiting for it |
+
+### The API client
+
+| # | Decision | Reason |
+|---|---|---|
+| **A1** | `scriptsh ls [--workspace ID] [-q text] [--tag t]` lists playbooks (`GET /playbooks`), `scriptsh workspaces` lists workspaces, `scriptsh whoami` the account | Finding the id to run |
+| **A2** | `scriptsh publish <file> [--to <playbook id>] [--workspace ID]`: without `--to` creates a playbook (`POST /playbooks`), with it mints a new version (`POST /playbooks/{id}/versions`). Prints the version id, the latest link and the run command | Publishing from CI is the reason to keep a playbook in a file |
+| **A3** | The file is YAML or JSON (by extension): `title`, `os_target`, optional `context`, `steps`. A step is either `{payload, context}` as the API takes it, or the payload alone (`{module: package, name: nginx}`). Unknown top-level keys are an error | The short form is what a person writes; the long form is what an export gives. A typo in a key must not silently publish a different playbook |
+| **A4** | `scriptsh pull <id> [-o file]` writes the verified script to stdout or a file (`0700`) | For a person who wants to read it, or run it by other means |
+| **A5** | API errors print the server's `error.message` and code; validation errors list each field. `--json` on the listing commands prints the raw response | The server's messages are written for people |
+
+## As built (phase 1)
+
+- Verified live against the dev stack: `login` with a password and with an emailed code, a refresh
+  after the access token expired (rotated, stored), `publish` of a YAML file and `--to` a new
+  version, `run` on two `sshd` containers in parallel (an unknown host key refused; a failure at
+  step 4 of 4 with the command's own error; ok; a check clean, then drift at steps 1 and 2 after a
+  hand edit, nothing changed, exit 3), each run's report in the private playbook's Recent runs
+  through the pull token, a substituted pinned key refused with both ids, `logout` revoking the
+  token.
+- Found on the way: a playbook's latest link is off by default, so a person's own playbook id
+  answered `404` on `/pull`; hence R1a.
+- Mutation-checked: the re-read under the lock, the lock itself, the global signature, the signed
+  hash, the unreachable outcome, the parallel bound, an option passed as a host.
+- Every run of one person reports under their one pull token, so the Machines tab shows the hosts
+  as one identity. Telling hosts apart needs a per-host identity (phase 2's machine tokens).
+
+## Phase 2 — `scriptsh agent` (planned, not built)
+
+A daemon on the server itself that keeps it on a playbook's latest version:
+
+- `scriptsh agent --playbook <id> [--playbook <id>]…` with a machine token (`SCRIPTSH_TOKEN` or
+  `--token-file`, never a person's session). It polls `/pull/<playbook id>` (the latest link) every
+  `--interval` (default 5 min, ±10 % jitter) with `If-None-Match`; a `304` costs nothing and is
+  audited as cached (M11).
+- On a new ETag: fetch the signature, verify (V1–V3; the key is pinned in the agent's state on
+  first start), run the script locally with `bash`, `SCRIPTSH_REPORT` on, so the Machines tab
+  shows the version and the result. A failed run is retried only when the version changes again,
+  or after `--retry-after`.
+- Optional `--check-every 1h`: a check run (`SCRIPTSH_CHECK=1`) between versions, reporting drift
+  (D5, D6), and `--fix-drift` to apply when it finds some.
+- State in `/var/lib/scriptsh/agent.json` (last ETag, version, result per playbook), one run at a
+  time per playbook, logs to the journal. `scriptsh agent install` writes and enables a systemd
+  unit with the token in a `0600` file.
+- Out of scope for the agent: pushing from the server (a webhook or a long poll - polling with a
+  304 is cheap and needs no new endpoint), rolling updates across a fleet.
+
+## Out of scope (phase 1)
+
+Browser or device-flow sign-in, generating steps from a description, editing a playbook's
+settings (access, tags, IP rules, listing), Windows, an inventory format with groups or
+per-host variables, copying files to hosts, release packaging (Homebrew, .deb).
+
+## Layout
+
+```
+cmd/scriptsh/            main
+internal/config/         paths, config.json, credentials.json, the lock
+internal/api/            HTTP client, sessions and refresh (C2–C5), error decoding
+internal/minisign/       signature verification (V2)
+internal/pull/           signature + script fetch, pinning (V1, V3, V4)
+internal/playbookfile/   the file format (A3)
+internal/runner/         hosts, ssh, progress parsing, results (R1–R8)
+internal/cli/            the commands
+```
+
+## Tests that must exist
+
+- minisign: a signature made by the server's own adapter (a fixture from the monolith) verifies;
+  one changed byte of the script, of the trusted comment, or a different key, is refused; a
+  trusted comment whose sha256 is not the script's is refused.
+- refresh: two concurrent refreshes against a fake server that refuses a retired token present
+  the old token **once**; a refused refresh removes the session.
+- runner, with a fake `ssh` on `PATH` that runs the command locally: the results and the exit code
+  for ok, a failure at a step, drift, and unreachable; variables reach the script and never appear
+  in the fake ssh's argv; `-j` bounds concurrency.
+- playbook file: the short and long step forms give the same request; an unknown key is refused.
+- live, against the dev stack: `login --code`, `publish` of a file, `run` against an `sshd`
+  container, with the report visible in the playbook's Recent runs.

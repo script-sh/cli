@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -eu
+argv=("$@")
+while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done
+shift
+destination=$1
+shift
+printf '%s\n' "${argv[@]}" > "$FAKE_SSH_DIR/$destination.argv"
+if [ "$destination" = down ]; then
+  echo "ssh: connect to host down port 22: Connection refused" >&2
+  exit 255
+fi
+date +%s%N > "$FAKE_SSH_DIR/$destination.start"
+FAKE_HOST=$destination bash -c "$*"
+status=$?
+date +%s%N > "$FAKE_SSH_DIR/$destination.end"
+exit $status
