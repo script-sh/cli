@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/script-sh/cli/internal/agent"
+	"github.com/script-sh/cli/internal/facts"
 )
 
 type agentFlags struct {
@@ -83,7 +85,7 @@ Machines tab. It needs a machine token and the playbook's latest link turned on.
   journalctl -u scriptsh-agent -f
   sudo scriptsh agent status`,
 	}
-	command.AddCommand(agentEnrolCommand(a), agentRunCommand(a), agentInstallCommand(a), agentUninstallCommand(a), agentStatusCommand(a), agentPinCommand(a))
+	command.AddCommand(agentFactsCommand(a), agentEnrolCommand(a), agentRunCommand(a), agentInstallCommand(a), agentUninstallCommand(a), agentStatusCommand(a), agentPinCommand(a))
 	return command
 }
 
@@ -389,4 +391,17 @@ uptime. Nothing else is collected - no environment, users, files or processes.`,
 	command.Flags().StringVar(&stateDir, "state-dir", "/var/lib/scriptsh", "where the agent keeps its state")
 	command.Flags().BoolVar(&replace, "replace", false, "enrol again, replacing the machine this state belongs to")
 	return command
+}
+
+func agentFactsCommand(a *app) *cobra.Command {
+	return &cobra.Command{
+		Use:   "facts",
+		Short: "Print the facts this server would report, exactly as sent",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			encoder := json.NewEncoder(a.out)
+			encoder.SetIndent("", "  ")
+			return encoder.Encode(facts.Collect(cmd.Context(), facts.System()))
+		},
+	}
 }
