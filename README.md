@@ -13,6 +13,7 @@ scriptsh ls
 scriptsh run <playbook id> -H web1,web2,deploy@web3:2222 -e DB_PASSWORD=… --report
 scriptsh run <playbook id> -f hosts.txt --check          # drift: changes nothing, exit 3 on drift
 scriptsh pull <version id> -o setup.sh                   # the verified script, to read
+scriptsh rollback <playbook id> --to 3                   # restore v3 as the newest version
 ```
 
 - `run` uses your `ssh`: `~/.ssh/config`, the agent and `known_hosts` apply, and an unknown host
