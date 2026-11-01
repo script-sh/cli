@@ -64,6 +64,7 @@ One static Go binary: nothing to install on the servers it runs against beyond `
 | **A3** | The file is YAML or JSON (by extension): `title`, `targets` (a list; `os_target` is the shorthand for one, both is an error; neither leaves the server's default, every supported Linux - `UNIVERSAL_SPEC.md`), optional `context`, `steps`. A step is either `{payload, context}` as the API takes it, or the payload alone (`{module: package, name: nginx}`); a package that differs on Alpine carries `names: {apk: …}`. Unknown top-level keys are an error | The short form is what a person writes; the long form is what an export gives. A typo in a key must not silently publish a different playbook |
 | **A4** | `scriptsh pull <id> [-o file]` writes the verified script to stdout or a file (`0700`) | For a person who wants to read it, or run it by other means |
 | **A5** | API errors print the server's `error.message` and code; validation errors list each field. `--json` on the listing commands prints the raw response | The server's messages are written for people |
+| **A6** | `scriptsh rollback <playbook id> --to <number \| version id>` restores that version as the newest one (`POST /playbooks/{id}/restore`, `ROLLBACK_SPEC.md`); a number is resolved through the version list | An undo a script or a person can run in one line, through the same approval as any edit |
 
 ## As built (phase 1)
 

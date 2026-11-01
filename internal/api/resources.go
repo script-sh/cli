@@ -59,6 +59,7 @@ type Version struct {
 	Targets           []string `json:"targets"`
 	Pullable          bool     `json:"pullable"`
 	RequiredVariables []string `json:"required_variables"`
+	RestoredFrom      *string  `json:"restored_from_version_id"`
 }
 
 type Playbook struct {
@@ -177,4 +178,31 @@ func (c *Client) RevokePullToken(ctx context.Context, id int64) error {
 func (c *Client) SigningKey(ctx context.Context) (SigningKey, error) {
 	var key SigningKey
 	return key, c.Anonymous(ctx, http.MethodGet, "/api/v1/signing-key", nil, nil, &key)
+}
+
+func (c *Client) VersionByNumber(ctx context.Context, playbookID string, number int) (VersionSummary, error) {
+	for offset := 0; ; offset += 100 {
+		var page struct {
+			Items []VersionSummary `json:"items"`
+			Total int              `json:"total"`
+		}
+		query := url.Values{"limit": {"100"}, "offset": {strconv.Itoa(offset)}}
+		if err := c.Call(ctx, http.MethodGet, "/api/v1/playbooks/"+url.PathEscape(playbookID)+"/versions", query, nil, &page); err != nil {
+			return VersionSummary{}, err
+		}
+		for _, version := range page.Items {
+			if version.VersionNumber == number {
+				return version, nil
+			}
+		}
+		if offset+len(page.Items) >= page.Total || len(page.Items) == 0 {
+			return VersionSummary{}, fmt.Errorf("playbook %s has no version %d", playbookID, number)
+		}
+	}
+}
+
+func (c *Client) Restore(ctx context.Context, playbookID, versionID string) (Version, error) {
+	var restored Version
+	body := map[string]string{"version_id": versionID}
+	return restored, c.Call(ctx, http.MethodPost, "/api/v1/playbooks/"+url.PathEscape(playbookID)+"/restore", nil, body, &restored)
 }
