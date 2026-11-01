@@ -167,6 +167,9 @@ func disks(mounts string) []Disk {
 		if len(fields) < 3 || !realFilesystems[fields[2]] || seen[fields[0]] || len(found) >= maxDisks {
 			continue
 		}
+		if info, err := os.Stat(fields[1]); err != nil || !info.IsDir() {
+			continue
+		}
 		var stat unix.Statfs_t
 		if unix.Statfs(fields[1], &stat) != nil {
 			continue
