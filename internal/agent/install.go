@@ -21,6 +21,7 @@ type Install struct {
 	Binary     string
 	Server     string
 	Token      string
+	Enrolled   bool
 	Playbooks  []string
 	PublicKey  string
 	EnvFile    string
@@ -36,6 +37,7 @@ type Paths struct {
 	Token    string
 	Env      string
 	StateDir string
+	OnDisk   string
 }
 
 func PathsUnder(root string) Paths {
@@ -45,6 +47,7 @@ func PathsUnder(root string) Paths {
 		Token:    filepath.Join(root, "/etc/scriptsh/agent.token"),
 		Env:      filepath.Join(root, "/etc/scriptsh/agent.env"),
 		StateDir: "/var/lib/scriptsh",
+		OnDisk:   filepath.Join(root, "/var/lib/scriptsh"),
 	}
 }
 
@@ -58,10 +61,12 @@ func quoteUnitArg(value string) string {
 func (i Install) unit(paths Paths, withEnv bool) string {
 	args := []string{installedAt, "agent", "run",
 		"--server", i.Server,
-		"--token-file", "/etc/scriptsh/agent.token",
 		"--state-dir", paths.StateDir,
 		"--interval", i.Interval.String(),
 		"--retry-after", i.RetryAfter.String(),
+	}
+	if !i.Enrolled {
+		args = append(args, "--token-file", "/etc/scriptsh/agent.token")
 	}
 	for _, id := range i.Playbooks {
 		args = append(args, "--playbook", id)
@@ -146,7 +151,7 @@ func systemctl(args ...string) error {
 }
 
 func (i Install) Apply() (Paths, error) {
-	if !strings.HasPrefix(i.Token, "ssmt_") {
+	if !i.Enrolled && !strings.HasPrefix(i.Token, "ssmt_") {
 		return Paths{}, errors.New("the agent needs a machine token (ssmt_…); create one in the workspace's Settings → Machine tokens")
 	}
 	if len(i.Playbooks) == 0 {
@@ -162,8 +167,10 @@ func (i Install) Apply() (Paths, error) {
 			return Paths{}, fmt.Errorf("copying the binary to %s: %w", paths.Binary, err)
 		}
 	}
-	if err := writeFile(paths.Token, []byte(i.Token+"\n"), 0o600); err != nil {
-		return Paths{}, err
+	if !i.Enrolled {
+		if err := writeFile(paths.Token, []byte(i.Token+"\n"), 0o600); err != nil {
+			return Paths{}, err
+		}
 	}
 	withEnv := i.EnvFile != ""
 	if withEnv {

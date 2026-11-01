@@ -83,7 +83,7 @@ Machines tab. It needs a machine token and the playbook's latest link turned on.
   journalctl -u scriptsh-agent -f
   sudo scriptsh agent status`,
 	}
-	command.AddCommand(agentRunCommand(a), agentInstallCommand(a), agentUninstallCommand(a), agentStatusCommand(a), agentPinCommand(a))
+	command.AddCommand(agentEnrolCommand(a), agentRunCommand(a), agentInstallCommand(a), agentUninstallCommand(a), agentStatusCommand(a), agentPinCommand(a))
 	return command
 }
 
@@ -95,10 +95,7 @@ func agentRunCommand(a *app) *cobra.Command {
 		Short: "Run the agent in the foreground",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			token, err := machineToken(flags.tokenFile)
-			if err != nil {
-				return err
-			}
+			token, _ := machineToken(flags.tokenFile)
 			variables, err := flags.variables()
 			if err != nil {
 				return err
@@ -148,6 +145,7 @@ func agentRunCommand(a *app) *cobra.Command {
 
 func agentInstallCommand(a *app) *cobra.Command {
 	var flags agentFlags
+	var enrolAs enrolFlags
 	var root string
 	command := &cobra.Command{
 		Use:   "install",
@@ -164,11 +162,23 @@ starts it.`,
 			if err != nil {
 				return err
 			}
-			token := os.Getenv("SCRIPTSH_TOKEN")
-			if token == "" {
-				if token, err = a.secret("Machine token (ssmt_…): "); err != nil {
+			stateDir := agent.PathsUnder(root).OnDisk
+			state, err := agent.ReadState(stateDir)
+			if err != nil {
+				return err
+			}
+			if state.Credential == "" {
+				token, err := a.machineTokenOrPrompt()
+				if err != nil {
 					return err
 				}
+				machine, err := agent.Enrol(cmd.Context(), agent.Enrolment{
+					Server: client.Server, Token: token, Name: enrolAs.name(), Labels: enrolAs.labels, StateDir: stateDir,
+				})
+				if err != nil {
+					return err
+				}
+				fmt.Fprintf(a.out, "Enrolled as machine %s.\n", machine)
 			}
 			binary, err := os.Executable()
 			if err != nil {
@@ -181,7 +191,7 @@ starts it.`,
 				Root:       root,
 				Binary:     binary,
 				Server:     client.Server,
-				Token:      strings.TrimSpace(token),
+				Enrolled:   true,
 				Playbooks:  flags.playbooks,
 				PublicKey:  flags.publicKey,
 				EnvFile:    flags.envFile,
@@ -198,6 +208,7 @@ starts it.`,
 		},
 	}
 	flags.bind(command)
+	enrolAs.bind(command)
 	command.Flags().StringVar(&root, "root", "/", "install under this directory instead of / (no systemctl)")
 	_ = command.Flags().MarkHidden("root")
 	return command
@@ -307,5 +318,75 @@ band: replacing a key is exactly what a forged server would ask for.`,
 	}
 	command.Flags().StringVar(&stateDir, "state-dir", "/var/lib/scriptsh", "the agent's state directory")
 	command.Flags().BoolVar(&replace, "replace", false, "replace the key that is pinned")
+	return command
+}
+
+type enrolFlags struct {
+	given  string
+	labels []string
+}
+
+func (e *enrolFlags) bind(command *cobra.Command) {
+	command.Flags().StringVar(&e.given, "name", "", "the machine's name on the platform (default: the hostname)")
+	command.Flags().StringArrayVar(&e.labels, "label", nil, "a label key=value, e.g. role=web (repeatable)")
+}
+
+func (e *enrolFlags) name() string {
+	if e.given != "" {
+		return e.given
+	}
+	host, err := os.Hostname()
+	if err != nil || host == "" {
+		return "machine"
+	}
+	return host
+}
+
+func (a *app) machineTokenOrPrompt() (string, error) {
+	if token := os.Getenv("SCRIPTSH_TOKEN"); token != "" {
+		return strings.TrimSpace(token), nil
+	}
+	token, err := a.secret("Machine token (ssmt_…): ")
+	return strings.TrimSpace(token), err
+}
+
+func agentEnrolCommand(a *app) *cobra.Command {
+	var enrolAs enrolFlags
+	var stateDir string
+	var replace bool
+	command := &cobra.Command{
+		Use:   "enroll",
+		Short: "Enrol this server on the platform as a machine",
+		Long: `Enrol this server on the platform as a machine.
+
+Uses a machine token once (SCRIPTSH_TOKEN or a prompt) and keeps the machine's
+own credential in the agent's state instead; the token is not stored. The
+platform then knows this server by name, with its labels and its facts: the
+OS, kernel, architecture, CPUs, memory, disks, installed packages, services and
+uptime. Nothing else is collected - no environment, users, files or processes.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			client, err := a.client()
+			if err != nil {
+				return err
+			}
+			token, err := a.machineTokenOrPrompt()
+			if err != nil {
+				return err
+			}
+			machine, err := agent.Enrol(cmd.Context(), agent.Enrolment{
+				Server: client.Server, Token: token, Name: enrolAs.name(), Labels: enrolAs.labels,
+				StateDir: stateDir, Replace: replace,
+			})
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(a.out, "Enrolled %s as machine %s on %s.\n", enrolAs.name(), machine, client.Server)
+			return nil
+		},
+	}
+	enrolAs.bind(command)
+	command.Flags().StringVar(&stateDir, "state-dir", "/var/lib/scriptsh", "where the agent keeps its state")
+	command.Flags().BoolVar(&replace, "replace", false, "enrol again, replacing the machine this state belongs to")
 	return command
 }

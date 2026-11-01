@@ -29,9 +29,13 @@ type Followed struct {
 }
 
 type State struct {
-	Server    string               `json:"server"`
-	PublicKey string               `json:"public_key,omitempty"`
-	Playbooks map[string]*Followed `json:"playbooks"`
+	Server      string               `json:"server"`
+	PublicKey   string               `json:"public_key,omitempty"`
+	MachineID   string               `json:"machine_id,omitempty"`
+	Credential  string               `json:"credential,omitempty"`
+	FactsHash   string               `json:"facts_hash,omitempty"`
+	FactsSentAt time.Time            `json:"facts_sent_at,omitzero"`
+	Playbooks   map[string]*Followed `json:"playbooks"`
 }
 
 type store struct {
