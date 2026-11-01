@@ -120,6 +120,14 @@ the web app, and every server following the playbook applies it within one inter
 - A check that keeps finding the same drift reports it on every check, so `run.drift` notifies
   each time; `--check-every` sets how often.
 
+### Fleet (`script-sh/monolith` `FLEET_SPEC.md`)
+
+| # | Decision | Reason |
+|---|---|---|
+| **G14** | `scriptsh agent enroll [--name] [--label k=v]…` uses a machine token **once** and keeps the machine's own credential (`ssmc_…`) in the state, `0600`; the token is not stored. `--replace` enrols again. `agent install` enrols first when the state has none, and the unit then carries no token file | A credential per server is what makes one server one row, and revocable alone |
+| **G15** | An enrolled agent pulls, reports and checks in with its credential; it heartbeats every interval and sends **facts** only when their hash (hostname, OS, kernel, arch, CPUs, memory, packages, services - not uptime, disk usage or the clock) changed or six hours passed. A `401` means the machine or its token was revoked: it says to enrol again | Liveness is cheap; facts cost bandwidth only when something about the machine changed |
+| **G16** | Facts are collected in Go without root-only tools beyond what the agent already runs: `/etc/os-release`, `uname`, `/proc/meminfo`, `/proc/mounts` + `statfs` (real filesystems, at most 20), `dpkg-query` or `apk list -I` (at most 10 000, marked truncated beyond), `systemctl` or OpenRC (at most 1 000 services), `/proc/uptime`. Nothing else | What `FLEET_SPEC.md` E10-E11 promises, and the help of `agent enroll` says so |
+
 Out of scope for the agent: pushing from the server (a webhook or a long poll - a `304` is cheap
 and needs no new endpoint), rolling updates across a fleet, a per-host identity other than one
 machine token per server, Windows and non-systemd init systems (`agent run` itself works anywhere).

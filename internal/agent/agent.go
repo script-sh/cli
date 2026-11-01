@@ -19,6 +19,7 @@ import (
 
 	"github.com/script-sh/cli/internal/api"
 	"github.com/script-sh/cli/internal/config"
+	"github.com/script-sh/cli/internal/facts"
 	"github.com/script-sh/cli/internal/minisign"
 )
 
@@ -44,6 +45,7 @@ type Config struct {
 	Log        io.Writer
 	HTTP       *http.Client
 	Now        func() time.Time
+	Facts      func(context.Context) facts.Facts
 }
 
 type Agent struct {
@@ -54,14 +56,12 @@ type Agent struct {
 	running sync.Mutex
 	saving  sync.Mutex
 	logging sync.Mutex
+	bearer  string
 }
 
 var playbookID = regexp.MustCompile(`^[0-9a-fA-F-]{36}$`)
 
 func Open(ctx context.Context, config Config) (*Agent, func(), error) {
-	if !strings.HasPrefix(config.Token, "ssmt_") {
-		return nil, nil, errors.New("the agent needs a machine token (ssmt_…): --token-file or SCRIPTSH_TOKEN")
-	}
 	if len(config.Playbooks) == 0 {
 		return nil, nil, errors.New("no playbooks to follow: pass --playbook <id>")
 	}
@@ -80,6 +80,9 @@ func Open(ctx context.Context, config Config) (*Agent, func(), error) {
 	if config.Now == nil {
 		config.Now = time.Now
 	}
+	if config.Facts == nil {
+		config.Facts = func(ctx context.Context) facts.Facts { return facts.Collect(ctx, facts.System()) }
+	}
 	agent := &Agent{config: config, store: store{dir: config.StateDir}}
 	release, err := agent.store.lock()
 	if err != nil {
@@ -88,6 +91,15 @@ func Open(ctx context.Context, config Config) (*Agent, func(), error) {
 	if agent.state, err = agent.store.load(); err != nil {
 		release()
 		return nil, nil, err
+	}
+	switch {
+	case agent.state.Credential != "":
+		agent.bearer = agent.state.Credential
+	case strings.HasPrefix(config.Token, "ssmt_"):
+		agent.bearer = config.Token
+	default:
+		release()
+		return nil, nil, errors.New("the agent is not enrolled and has no machine token: run scriptsh agent enroll, or pass --token-file")
 	}
 	if err := agent.pinKey(ctx); err != nil {
 		release()
@@ -183,7 +195,7 @@ func (a *Agent) get(ctx context.Context, path, etag string) (int, []byte, string
 		return 0, nil, "", err
 	}
 	req.Header.Set("User-Agent", api.UserAgent()+" agent")
-	req.Header.Set("Authorization", "Bearer "+a.config.Token)
+	req.Header.Set("Authorization", "Bearer "+a.bearer)
 	if etag != "" {
 		req.Header.Set("If-None-Match", etag)
 	}
@@ -207,6 +219,9 @@ func comment(body []byte) string {
 }
 
 func (a *Agent) Pass(ctx context.Context) error {
+	if err := a.Heartbeat(ctx); err != nil {
+		a.logf("", "heartbeat: %v", err)
+	}
 	var wait sync.WaitGroup
 	errs := make([]error, len(a.config.Playbooks))
 	for i, id := range a.config.Playbooks {
@@ -222,6 +237,22 @@ func (a *Agent) Pass(ctx context.Context) error {
 
 func (a *Agent) Loop(ctx context.Context) {
 	var wait sync.WaitGroup
+	if a.state.Credential != "" {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			for {
+				if err := a.Heartbeat(ctx); err != nil && ctx.Err() == nil {
+					a.logf("", "heartbeat: %v", err)
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(a.config.Interval):
+				}
+			}
+		}()
+	}
 	for _, id := range a.config.Playbooks {
 		wait.Add(1)
 		go func() {
@@ -368,7 +399,7 @@ func (a *Agent) environment(check bool) []string {
 	for _, variable := range a.config.Variables {
 		env = append(env, variable.Name+"="+variable.Value)
 	}
-	env = append(env, "SCRIPTSH_REPORT="+a.config.Server, "SCRIPTSH_TOKEN="+a.config.Token)
+	env = append(env, "SCRIPTSH_REPORT="+a.config.Server, "SCRIPTSH_TOKEN="+a.bearer)
 	if check {
 		env = append(env, "SCRIPTSH_CHECK=1")
 	}
