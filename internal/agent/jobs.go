@@ -1,0 +1,382 @@
+package agent
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/script-sh/cli/internal/api"
+	"github.com/script-sh/cli/internal/minisign"
+)
+
+const (
+	jobWaitSeconds   = 30
+	noChannelPause   = time.Minute
+	logTailBytes     = 256 << 10
+	finishTimeout    = 30 * time.Second
+	errorTextLimit   = 500
+	pullStatusPrefix = "pull answered"
+)
+
+var (
+	errNoJobChannel = errors.New("this server has no job channel yet; asking again in a minute")
+	errLeaseLost    = errors.New("the job is no longer this machine's to report (lease lost)")
+)
+
+var (
+	jobProgressEvery = 30 * time.Second
+	jobRetryFor      = 10 * time.Minute
+	transientPause   = 15 * time.Second
+)
+
+type claimedJob struct {
+	Job struct {
+		ID         string `json:"id"`
+		Kind       string `json:"kind"`
+		VersionID  string `json:"version_id"`
+		PlaybookID string `json:"playbook_id"`
+	} `json:"job"`
+	Lease string `json:"lease"`
+}
+
+type stepLine struct {
+	Index   int    `json:"index"`
+	Status  string `json:"status"`
+	Seconds int    `json:"seconds"`
+}
+
+type finalPull struct {
+	status int
+	text   string
+}
+
+func (f finalPull) Error() string {
+	return fmt.Sprintf("%s %d (%s)", pullStatusPrefix, f.status, f.text)
+}
+
+func (a *Agent) Enrolled() bool {
+	return a.enrolled()
+}
+
+func (a *Agent) enrolled() bool {
+	a.saving.Lock()
+	defer a.saving.Unlock()
+	return a.state.Credential != ""
+}
+
+func (a *Agent) jobLoop(ctx context.Context) {
+	announced := false
+	for ctx.Err() == nil {
+		pause, err := a.nextJob(ctx, jobWaitSeconds)
+		switch {
+		case errors.Is(err, errNoJobChannel):
+			if !announced {
+				a.logf("", "jobs: %v", err)
+				announced = true
+			}
+		case err != nil && ctx.Err() == nil:
+			a.logf("", "jobs: %v", err)
+		}
+		if pause <= 0 {
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(pause):
+		}
+	}
+}
+
+func (a *Agent) nextJob(ctx context.Context, wait int) (time.Duration, error) {
+	req, err := http.NewRequestWithContext(
+		ctx, http.MethodGet, a.config.Server+"/api/v1/agent/jobs/next?wait="+strconv.Itoa(wait), nil,
+	)
+	if err != nil {
+		return a.config.Interval, err
+	}
+	req.Header.Set("User-Agent", api.UserAgent()+" agent")
+	req.Header.Set("Authorization", "Bearer "+a.bearer)
+	resp, err := a.config.HTTP.Do(req)
+	if err != nil {
+		return a.config.Interval, fmt.Errorf("cannot reach %s: %w", a.config.Server, err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return a.config.Interval, err
+	}
+	switch resp.StatusCode {
+	case http.StatusNoContent:
+		return 0, nil
+	case http.StatusOK:
+	case http.StatusNotFound:
+		return noChannelPause, errNoJobChannel
+	case http.StatusUnauthorized:
+		return a.config.Interval, ErrNotEnrolled
+	case http.StatusTooManyRequests:
+		return retryAfter(resp.Header.Get("Retry-After")), nil
+	default:
+		return a.config.Interval, problem(resp.StatusCode, body)
+	}
+	var claimed claimedJob
+	if err := json.Unmarshal(body, &claimed); err != nil || claimed.Job.ID == "" || claimed.Lease == "" {
+		return a.config.Interval, errors.New("the server answered a job without an id or a lease")
+	}
+	return 0, a.runJob(ctx, &claimed)
+}
+
+func retryAfter(header string) time.Duration {
+	seconds, err := strconv.Atoi(strings.TrimSpace(header))
+	if err != nil || seconds <= 0 {
+		return 5 * time.Second
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+func (a *Agent) runJob(ctx context.Context, claimed *claimedJob) error {
+	job := claimed.Job
+	label := "job " + job.ID
+	a.logf(label, "%s version %s", job.Kind, job.VersionID)
+	script, err := a.fetchJob(ctx, claimed)
+	if errors.Is(err, errLeaseLost) {
+		return err
+	}
+	if err != nil {
+		a.logf(label, "not run: %v", err)
+		return a.finishJob(ctx, claimed, nil, err.Error(), nil, "")
+	}
+	statusFile, err := a.statusFile(job.ID)
+	if err != nil {
+		return a.finishJob(ctx, claimed, nil, err.Error(), nil, "")
+	}
+	defer os.Remove(statusFile)
+	steps := &stepReader{path: statusFile, sent: map[int]bool{}}
+	reporting, stop := a.reportProgress(claimed, steps)
+	code, logPath, runErr := a.executeWith(
+		job.PlaybookID, script, "job-"+job.Kind, job.Kind == "check",
+		[]string{"SCRIPTSH_STATUS_FILE=" + statusFile},
+	)
+	stop()
+	if errors.Is(reporting(), errLeaseLost) {
+		a.logf(label, "finished (exit %d) but %v", code, errLeaseLost)
+		return errLeaseLost
+	}
+	a.logf(label, "finished (exit %d)", code)
+	if runErr != nil {
+		return a.finishJob(ctx, claimed, nil, runErr.Error(), steps.unsent(), logPath)
+	}
+	return a.finishJob(ctx, claimed, &code, "", steps.unsent(), logPath)
+}
+
+func (a *Agent) fetchJob(ctx context.Context, claimed *claimedJob) ([]byte, error) {
+	version := url.PathEscape(claimed.Job.VersionID)
+	script, err := a.pullFinal(ctx, claimed, "/pull/"+version)
+	if err != nil {
+		return nil, err
+	}
+	signature, err := a.pullFinal(ctx, claimed, "/pull/"+version+"/signature")
+	if err != nil {
+		return nil, err
+	}
+	signed, err := minisign.Verify(a.key, script, string(signature))
+	if err != nil {
+		return nil, fmt.Errorf("the signature does not verify: %w", err)
+	}
+	if signed.Version != claimed.Job.VersionID {
+		return nil, fmt.Errorf("the signature is for version %s, not %s", signed.Version, claimed.Job.VersionID)
+	}
+	return script, nil
+}
+
+func (a *Agent) pullFinal(ctx context.Context, claimed *claimedJob, path string) ([]byte, error) {
+	deadline := a.config.Now().Add(jobRetryFor)
+	for {
+		status, body, _, err := a.get(ctx, path, "")
+		switch {
+		case err == nil && status == http.StatusOK:
+			return body, nil
+		case err == nil && isFinal(status):
+			return nil, finalPull{status, comment(body)}
+		}
+		if err == nil {
+			err = finalPull{status, comment(body)}
+		}
+		if !a.config.Now().Before(deadline) {
+			return nil, err
+		}
+		if progressErr := a.sendProgress(ctx, claimed, nil); errors.Is(progressErr, errLeaseLost) {
+			return nil, errLeaseLost
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(transientPause):
+		}
+	}
+}
+
+func isFinal(status int) bool {
+	switch status {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusGone:
+		return true
+	}
+	return false
+}
+
+func (a *Agent) statusFile(jobID string) (string, error) {
+	dir, err := filepath.Abs(a.store.path("jobs"))
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	path := filepath.Join(dir, url.PathEscape(jobID)+".status")
+	return path, os.WriteFile(path, nil, 0o600)
+}
+
+type stepReader struct {
+	mu   sync.Mutex
+	path string
+	sent map[int]bool
+}
+
+func (r *stepReader) unsent() []stepLine {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	file, err := os.Open(r.path)
+	if err != nil {
+		return nil
+	}
+	defer file.Close()
+	var lines []stepLine
+	scanner := bufio.NewScanner(file)
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
+		if len(fields) != 4 || fields[0] != "step" {
+			continue
+		}
+		index, indexErr := strconv.Atoi(fields[1])
+		seconds, secondsErr := strconv.Atoi(fields[3])
+		if indexErr != nil || secondsErr != nil || r.sent[index] {
+			continue
+		}
+		r.sent[index] = true
+		lines = append(lines, stepLine{Index: index, Status: fields[2], Seconds: seconds})
+	}
+	return lines
+}
+
+func (a *Agent) reportProgress(claimed *claimedJob, steps *stepReader) (func() error, func()) {
+	done := make(chan struct{})
+	finished := make(chan struct{})
+	var lost error
+	go func() {
+		defer close(finished)
+		ticker := time.NewTicker(jobProgressEvery)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				err := a.sendProgress(context.Background(), claimed, steps.unsent())
+				if errors.Is(err, errLeaseLost) {
+					lost = err
+					return
+				}
+				if err != nil {
+					a.logf("job "+claimed.Job.ID, "progress: %v", err)
+				}
+			}
+		}
+	}()
+	stop := func() {
+		close(done)
+		<-finished
+	}
+	return func() error { return lost }, stop
+}
+
+func (a *Agent) sendProgress(ctx context.Context, claimed *claimedJob, steps []stepLine) error {
+	if steps == nil {
+		steps = []stepLine{}
+	}
+	return a.jobPost(ctx, claimed, "progress", map[string]any{"lease": claimed.Lease, "steps": steps})
+}
+
+func (a *Agent) finishJob(
+	ctx context.Context, claimed *claimedJob, code *int, failure string, steps []stepLine, logPath string,
+) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finishTimeout)
+	defer cancel()
+	if steps == nil {
+		steps = []stepLine{}
+	}
+	body := map[string]any{"lease": claimed.Lease, "steps": steps}
+	if code != nil {
+		body["exit_code"] = *code
+	} else {
+		if len(failure) > errorTextLimit {
+			failure = failure[:errorTextLimit]
+		}
+		body["error"] = failure
+	}
+	if tail := logTail(logPath); tail != "" {
+		body["log"] = tail
+	}
+	err := a.jobPost(ctx, claimed, "finish", body)
+	var refused unprocessable
+	if errors.As(err, &refused) && body["log"] != nil {
+		delete(body, "log")
+		err = a.jobPost(ctx, claimed, "finish", body)
+	}
+	return err
+}
+
+func logTail(path string) string {
+	if path == "" {
+		return ""
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	if len(data) > logTailBytes {
+		data = data[len(data)-logTailBytes:]
+	}
+	return strings.ToValidUTF8(string(data), "�")
+}
+
+type unprocessable struct{ error }
+
+func (a *Agent) jobPost(ctx context.Context, claimed *claimedJob, action string, body any) error {
+	address := a.config.Server + "/api/v1/agent/jobs/" + url.PathEscape(claimed.Job.ID) + "/" + action
+	status, answer, err := post(ctx, a.config.HTTP, address, a.bearer, body)
+	switch {
+	case err != nil:
+		return fmt.Errorf("cannot reach %s: %w", a.config.Server, err)
+	case status == http.StatusNoContent:
+		return nil
+	case status == http.StatusConflict:
+		return errLeaseLost
+	case status == http.StatusUnauthorized:
+		return ErrNotEnrolled
+	case status == http.StatusUnprocessableEntity:
+		return unprocessable{problem(status, answer)}
+	default:
+		return problem(status, answer)
+	}
+}

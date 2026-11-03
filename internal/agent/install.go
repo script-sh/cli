@@ -154,8 +154,8 @@ func (i Install) Apply() (Paths, error) {
 	if !i.Enrolled && !strings.HasPrefix(i.Token, "ssmt_") {
 		return Paths{}, errors.New("the agent needs a machine token (ssmt_…); create one in the workspace's Settings → Machine tokens")
 	}
-	if len(i.Playbooks) == 0 {
-		return Paths{}, errors.New("no playbooks to follow: pass --playbook <id>")
+	if len(i.Playbooks) == 0 && !i.Enrolled {
+		return Paths{}, errors.New("no playbooks to follow: pass --playbook <id>, or enrol the machine to take jobs")
 	}
 	live := i.Root == "" || i.Root == "/"
 	if live && os.Geteuid() != 0 {

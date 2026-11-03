@@ -128,8 +128,36 @@ the web app, and every server following the playbook applies it within one inter
 | **G15** | An enrolled agent pulls, reports and checks in with its credential; it heartbeats every interval and sends **facts** only when their hash (hostname, OS, kernel, arch, CPUs, memory, packages, services - not uptime, disk usage or the clock) changed or six hours passed. A `401` means the machine or its token was revoked: it says to enrol again | Liveness is cheap; facts cost bandwidth only when something about the machine changed |
 | **G16** | Facts are collected in Go without root-only tools beyond what the agent already runs: `/etc/os-release`, `uname`, `/proc/meminfo`, `/proc/mounts` + `statfs` (real filesystems, at most 20), `dpkg-query` or `apk list -I` (at most 10 000, marked truncated beyond), `systemctl` or OpenRC (at most 1 000 services), `/proc/uptime`. Nothing else | What `FLEET_SPEC.md` E10-E11 promises, and the help of `agent enroll` says so |
 
-Out of scope for the agent: pushing from the server (a webhook or a long poll - a `304` is cheap
-and needs no new endpoint), rolling updates across a fleet, a per-host identity other than one
+### Jobs (`script-sh/monolith` `COMMAND_CHANNEL_SPEC.md`)
+
+A person applies or checks a version on chosen machines from the web app; an enrolled agent takes
+those jobs and reports each step.
+
+| # | Decision | Reason |
+|---|---|---|
+| **G17** | An **enrolled** agent runs a job loop beside its playbook loops: `GET /api/v1/agent/jobs/next?wait=30` with its credential, again at once after a `204`. A `404` (an API without jobs) is logged once and asked again after a minute; `401` is G15's "enrol again"; `429` waits its `Retry-After`; a network error waits the interval. An agent with only a machine token has no job loop | The server holds the poll and answers when a job is dispatched; no inbound port, and a server older than jobs is not an error |
+| **G18** | `--playbook` becomes optional for an enrolled agent: one that follows nothing still takes jobs. Not enrolled, it still needs at least one | A server managed only through jobs is a real setup; a token-only agent has nothing to do without playbooks |
+| **G19** | A job fetches **its pinned version**, `/pull/<version_id>` and its signature, verifies them with the pinned key and requires the signed version to be the job's; anything else runs nothing and finishes the job with the reason (`error`). A pull answering `401`, `403`, `404` or `410` finishes it the same way; `429` (after `Retry-After`), `503`, other `5xx` and network errors are retried for up to 10 minutes, sending `progress` meanwhile | V1-V2 hold for jobs as for following; a fleet behind one address meets the per-address pull throttle and must not fail for it (`COMMAND_CHANNEL_SPEC.md` C24) |
+| **G20** | The script runs under the **same machine-wide run lock** as following (G6), with G5's environment, `SCRIPTSH_CHECK=1` for a check, and `SCRIPTSH_STATUS_FILE` = an absolute file in the state directory. The job loop does not ask for another job while one runs | One script at a time on a machine, whichever loop started it (C12) |
+| **G21** | While it runs, every 30 s the agent sends `progress` with the `step` lines read since the last one (the lease is 2 min). `finish` sends the exit code, the remaining lines (the first per step index), and the last 256 KiB of the run's output; a `422` on `finish` is retried once without the log. A `409 lease_lost` stops reporting that job; the script is still allowed to finish (G11) | The server requeues a job whose lease lapses; a stalled agent must not write into the next attempt, and a half-applied step is worse than a late one |
+| **G22** | Each job's output is a run log like any other, under the playbook's logs (`job-apply`, `job-check`) | `journalctl` and `agent status` stay the places an operator looks |
+
+As built (jobs):
+
+- `internal/agent/jobs.go`: `jobLoop` beside the playbook loops for an enrolled agent; `Pass` (`--once`)
+  asks for a job once with `wait=0`, which is also what registers the machine as able to take jobs.
+  Runs go through `executeWith`, the same mutex as following, with `SCRIPTSH_STATUS_FILE` in
+  `<state-dir>/jobs/`; `progress` every 30 s from a goroutine stopped before `finish`.
+- Verified live against `script-sh/monolith#60` on a throwaway database: an agent in Debian 12 enrolled,
+  polled once, took an `apply` dispatched to `role=web` (steps `changed, changed, ran`), a second
+  (`ok, ok, ran`), and after a hand `chmod` a `check` (`ok, drift, unchecked`, outcome `drift`, the mode
+  left as it was). Running as a daemon with `--interval 10m`, it finished a dispatched job less than a
+  second after the dispatch.
+- Mutation-checked: the signed version not compared with the job's, a `429` treated as final, step
+  lines not deduplicated, a lost lease ignored, a check run without `SCRIPTSH_CHECK`.
+
+Out of scope for the agent: pushing playbook versions from the server (following still polls - a
+`304` is cheap; jobs are the long poll), rolling updates across a fleet, a per-host identity other than one
 machine token per server, Windows and non-systemd init systems (`agent run` itself works anywhere).
 
 ## Out of scope (phase 1)
