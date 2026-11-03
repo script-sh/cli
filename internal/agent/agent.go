@@ -62,9 +62,6 @@ type Agent struct {
 var playbookID = regexp.MustCompile(`^[0-9a-fA-F-]{36}$`)
 
 func Open(ctx context.Context, config Config) (*Agent, func(), error) {
-	if len(config.Playbooks) == 0 {
-		return nil, nil, errors.New("no playbooks to follow: pass --playbook <id>")
-	}
 	for _, id := range config.Playbooks {
 		if !playbookID.MatchString(id) {
 			return nil, nil, fmt.Errorf("%q is not a playbook id", id)
@@ -91,6 +88,10 @@ func Open(ctx context.Context, config Config) (*Agent, func(), error) {
 	if agent.state, err = agent.store.load(); err != nil {
 		release()
 		return nil, nil, err
+	}
+	if len(config.Playbooks) == 0 && agent.state.Credential == "" {
+		release()
+		return nil, nil, errors.New("no playbooks to follow: pass --playbook <id>, or enrol the machine to take jobs")
 	}
 	switch {
 	case agent.state.Credential != "":
@@ -232,11 +233,23 @@ func (a *Agent) Pass(ctx context.Context) error {
 		}()
 	}
 	wait.Wait()
+	if a.enrolled() {
+		if _, err := a.nextJob(ctx, 0); err != nil && !errors.Is(err, errNoJobChannel) {
+			errs = append(errs, err)
+		}
+	}
 	return errors.Join(errs...)
 }
 
 func (a *Agent) Loop(ctx context.Context) {
 	var wait sync.WaitGroup
+	if a.enrolled() {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			a.jobLoop(ctx)
+		}()
+	}
 	if a.state.Credential != "" {
 		wait.Add(1)
 		go func() {
@@ -388,7 +401,7 @@ func (a *Agent) check(id string, followed *Followed, script []byte) error {
 	return a.commit(id, followed)
 }
 
-func (a *Agent) environment(check bool) []string {
+func (a *Agent) environment(check bool, extra []string) []string {
 	var env []string
 	for _, entry := range os.Environ() {
 		name, _, _ := strings.Cut(entry, "=")
@@ -403,20 +416,30 @@ func (a *Agent) environment(check bool) []string {
 	if check {
 		env = append(env, "SCRIPTSH_CHECK=1")
 	}
-	return env
+	return append(env, extra...)
 }
 
 func (a *Agent) execute(id string, script []byte, kind string, check bool) (int, error) {
+	code, _, err := a.executeWith(id, script, kind, check, nil)
+	return code, err
+}
+
+func (a *Agent) executeWith(id string, script []byte, kind string, check bool, extra []string) (int, string, error) {
 	a.running.Lock()
 	defer a.running.Unlock()
 	logFile, err := a.store.newLog(id, kind, a.config.Now())
 	if err != nil {
-		return -1, err
+		return -1, "", err
 	}
 	defer logFile.Close()
+	code, err := a.runLogged(id, script, check, extra, logFile)
+	return code, logFile.Name(), err
+}
+
+func (a *Agent) runLogged(id string, script []byte, check bool, extra []string, logFile *os.File) (int, error) {
 	cmd := exec.Command(a.config.Bash, "-s")
 	cmd.Stdin = bytes.NewReader(script)
-	cmd.Env = a.environment(check)
+	cmd.Env = a.environment(check, extra)
 	cmd.Stdout = logFile
 	stderr, err := cmd.StderrPipe()
 	if err != nil {

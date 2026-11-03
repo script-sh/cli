@@ -81,6 +81,9 @@ The agent asks for each playbook's latest version every --interval, verifies the
 signature, runs a new version with bash and reports the result to the playbook's
 Machines tab. It needs a machine token and the playbook's latest link turned on.
 
+An enrolled agent also takes jobs: apply or check a version, dispatched to this
+machine from the web app. It reports each step, and runs one script at a time.
+
   sudo scriptsh agent install --server https://api.example.com --playbook <id>
   journalctl -u scriptsh-agent -f
   sudo scriptsh agent status`,
@@ -132,7 +135,11 @@ func agentRunCommand(a *app) *cobra.Command {
 				}
 				return nil
 			}
-			fmt.Fprintf(a.errOut, "following %d playbook(s) on %s every %s\n", len(flags.playbooks), client.Server, flags.interval)
+			jobs := ""
+			if follower.Enrolled() {
+				jobs = " and taking jobs"
+			}
+			fmt.Fprintf(a.errOut, "following %d playbook(s) on %s every %s%s\n", len(flags.playbooks), client.Server, flags.interval, jobs)
 			follower.Loop(ctx)
 			fmt.Fprintln(a.errOut, "stopped")
 			return nil
