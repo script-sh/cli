@@ -35,6 +35,8 @@ var (
 )
 
 var (
+	jobBackoffFirst  = 2 * time.Second
+	jobBackoffMost   = time.Minute
 	jobProgressEvery = 30 * time.Second
 	jobRetryFor      = 10 * time.Minute
 	transientPause   = 15 * time.Second
@@ -54,6 +56,18 @@ type stepLine struct {
 	Index   int    `json:"index"`
 	Status  string `json:"status"`
 	Seconds int    `json:"seconds"`
+}
+
+type unreachable struct {
+	err error
+}
+
+func (u unreachable) Error() string {
+	return u.err.Error()
+}
+
+func (u unreachable) Unwrap() error {
+	return u.err
 }
 
 type finalPull struct {
@@ -77,8 +91,16 @@ func (a *Agent) enrolled() bool {
 
 func (a *Agent) jobLoop(ctx context.Context) {
 	announced := false
+	backoff := jobBackoffFirst
 	for ctx.Err() == nil {
 		pause, err := a.nextJob(ctx, jobWaitSeconds)
+		var down unreachable
+		if errors.As(err, &down) {
+			pause = backoff
+			backoff = min(backoff*2, jobBackoffMost)
+		} else {
+			backoff = jobBackoffFirst
+		}
 		switch {
 		case errors.Is(err, errNoJobChannel):
 			if !announced {
@@ -110,12 +132,15 @@ func (a *Agent) nextJob(ctx context.Context, wait int) (time.Duration, error) {
 	req.Header.Set("Authorization", "Bearer "+a.bearer)
 	resp, err := a.config.HTTP.Do(req)
 	if err != nil {
-		return a.config.Interval, fmt.Errorf("cannot reach %s: %w", a.config.Server, err)
+		return 0, unreachable{fmt.Errorf("cannot reach %s: %w", a.config.Server, err)}
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return a.config.Interval, err
+		return 0, unreachable{err}
+	}
+	if resp.StatusCode >= http.StatusInternalServerError {
+		return 0, unreachable{problem(resp.StatusCode, body)}
 	}
 	switch resp.StatusCode {
 	case http.StatusNoContent:
