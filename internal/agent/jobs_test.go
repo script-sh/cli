@@ -29,6 +29,7 @@ type jobServer struct {
 	mu        sync.Mutex
 	inner     *platform
 	noChannel bool
+	downFor   int
 	queue     []queuedJob
 	pullFails []int
 	leaseLost bool
@@ -48,6 +49,11 @@ func (j *jobServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	case r.URL.Path == "/api/v1/agent/jobs/next":
 		defer j.mu.Unlock()
+		if j.downFor > 0 {
+			j.downFor--
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
 		if j.noChannel {
 			w.WriteHeader(http.StatusNotFound)
 			return
@@ -213,4 +219,41 @@ func TestAnEnrolledAgentWithoutPlaybooksTakesJobsAndAnOldServerIsNoError(t *test
 	if err := h.pass(); err != nil {
 		t.Fatalf("an API without jobs failed the pass: %v", err)
 	}
+}
+
+func TestAnUnreachableServerIsAskedAgainWithinSecondsNotAfterTheInterval(t *testing.T) {
+	h, jobs := enrolledHarness(t)
+	h.config.Interval = time.Hour
+	first, most := jobBackoffFirst, jobBackoffMost
+	jobBackoffFirst, jobBackoffMost = 10*time.Millisecond, 40*time.Millisecond
+	t.Cleanup(func() { jobBackoffFirst, jobBackoffMost = first, most })
+	h.platform.publish(jobVersion, jobVersion, "exit 0\n")
+	jobs.downFor = 3
+	jobs.queue = []queuedJob{{id: "job-1", kind: "apply"}}
+	agent, release, err := Open(context.Background(), h.config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		agent.jobLoop(ctx)
+		close(done)
+	}()
+
+	for ctx.Err() == nil {
+		jobs.mu.Lock()
+		finished := len(jobs.finished)
+		jobs.mu.Unlock()
+		if finished == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-done
+
+	jobs.lastFinish(t)
 }
