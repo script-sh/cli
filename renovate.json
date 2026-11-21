@@ -12,15 +12,12 @@
   ],
   "minimumReleaseAge": "3 days",
   "internalChecksFilter": "strict",
-  "prConcurrentLimit": 5,
+  "prConcurrentLimit": 0,
   "labels": [
     "dependencies"
   ],
   "lockFileMaintenance": {
-    "enabled": true,
-    "schedule": [
-      "before 6am on the first day of the month"
-    ]
+    "enabled": false
   },
   "vulnerabilityAlerts": {
     "enabled": true,
@@ -35,25 +32,17 @@
   },
   "packageRules": [
     {
-      "description": "One weekly PR for every non-major update",
-      "matchUpdateTypes": [
-        "minor",
-        "patch",
-        "digest",
-        "pin"
+      "description": "Every update of the week in one PR, majors included",
+      "matchPackageNames": [
+        "*"
       ],
-      "groupName": "non-major dependencies",
-      "groupSlug": "non-major"
-    },
-    {
-      "description": "Major updates one by one, never grouped",
-      "matchUpdateTypes": [
-        "major"
-      ],
-      "groupName": null
+      "groupName": "all dependencies",
+      "groupSlug": "all"
     }
   ],
   "postUpdateOptions": [
     "gomodTidy"
-  ]
+  ],
+  "separateMajorMinor": false,
+  "separateMultipleMajor": false
 }
