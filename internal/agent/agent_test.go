@@ -2,15 +2,13 @@ package agent
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -19,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"golang.org/x/crypto/blake2b"
+	"github.com/script-sh/cli/internal/minisign/minisigntest"
 )
 
 const (
@@ -28,67 +26,55 @@ const (
 	token  = "ssmt_test"
 )
 
-type signer struct {
-	id      [8]byte
-	private ed25519.PrivateKey
-}
-
-func newSigner(t *testing.T) signer {
-	t.Helper()
-	public, private, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var s signer
-	digest := blake2b.Sum512(public)
-	copy(s.id[:], digest[:8])
-	s.private = private
-	return s
-}
-
-func (s signer) publicKey() string {
-	raw := append(append([]byte("Ed"), s.id[:]...), s.private.Public().(ed25519.PublicKey)...)
-	return base64.StdEncoding.EncodeToString(raw)
-}
-
-func (s signer) sign(script []byte, version string) string {
-	digest := blake2b.Sum512(script)
-	signature := ed25519.Sign(s.private, digest[:])
-	sum := sha256.Sum256(script)
-	trusted := fmt.Sprintf("script.sh version=%s sha256=%s", version, hex.EncodeToString(sum[:]))
-	global := ed25519.Sign(s.private, append(append([]byte{}, signature...), trusted...))
-	line := base64.StdEncoding.EncodeToString(append(append([]byte("ED"), s.id[:]...), signature...))
-	return "untrusted comment: test\n" + line + "\ntrusted comment: " + trusted + "\n" + base64.StdEncoding.EncodeToString(global) + "\n"
-}
-
 type published struct {
-	script  string
-	version string
+	script string
+	about  minisigntest.Script
+}
+
+type report struct {
+	path   string
+	query  url.Values
+	bearer string
 }
 
 type platform struct {
 	mu        sync.Mutex
-	signer    signer
-	forger    *signer
+	signer    minisigntest.Signer
+	forger    *minisigntest.Signer
 	playbooks map[string]published
+	numbers   map[string]int
 	bearers   []string
+	reports   []report
 }
 
-func (p *platform) publish(playbook, version, script string) {
+func (p *platform) publish(address, version, script string) {
+	p.mu.Lock()
+	p.numbers[address]++
+	number := p.numbers[address]
+	p.mu.Unlock()
+	p.publishAs(address, minisigntest.Script{Playbook: address, Version: version, Number: number}, script)
+}
+
+func (p *platform) publishAs(address string, about minisigntest.Script, script string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.playbooks[playbook] = published{script: script, version: version}
+	p.playbooks[address] = published{script: script, about: about}
 }
 
 func (p *platform) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if r.URL.Path == "/api/v1/signing-key" {
-		fmt.Fprintf(w, `{"enabled": true, "key_id": "x", "public_key": %q}`, p.signer.publicKey())
+		fmt.Fprintf(w, `{"enabled": true, "key_id": %q, "public_key": %q}`, p.signer.KeyID(), p.signer.PublicKey())
 		return
 	}
 	p.bearers = append(p.bearers, r.Header.Get("Authorization"))
 	path := strings.TrimPrefix(r.URL.Path, "/pull/")
+	if r.Method == http.MethodPost && strings.HasSuffix(path, "/runs") {
+		p.reports = append(p.reports, report{path: r.URL.Path, query: r.URL.Query(), bearer: r.Header.Get("Authorization")})
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	id, wantsSignature := strings.CutSuffix(path, "/signature")
 	current, ok := p.playbooks[id]
 	if !ok {
@@ -103,7 +89,7 @@ func (p *platform) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if p.forger != nil {
 			with = *p.forger
 		}
-		fmt.Fprint(w, with.sign([]byte(current.script), current.version))
+		fmt.Fprint(w, with.SignScript([]byte(current.script), current.about))
 		return
 	}
 	w.Header().Set("ETag", etag)
@@ -125,7 +111,7 @@ type harness struct {
 
 func newHarness(t *testing.T, playbooks ...string) *harness {
 	h := &harness{t: t, clock: time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC), work: t.TempDir()}
-	h.platform = &platform{signer: newSigner(t), playbooks: map[string]published{}}
+	h.platform = &platform{signer: minisigntest.New(), playbooks: map[string]published{}, numbers: map[string]int{}}
 	h.server = httptest.NewServer(h.platform)
 	t.Cleanup(h.server.Close)
 	h.config = Config{
@@ -164,7 +150,7 @@ func (h *harness) lines(name string) []string {
 }
 
 func (h *harness) appending(word string) string {
-	return fmt.Sprintf("echo %s >> %s/applied\necho \"$SCRIPTSH_REPORT $SCRIPTSH_TOKEN\" > %s/env\n", word, h.work, h.work)
+	return fmt.Sprintf("echo %s >> %s/applied\n", word, h.work)
 }
 
 func TestANewVersionRunsOnceAndAnUnchangedOneNever(t *testing.T) {
@@ -179,9 +165,6 @@ func TestANewVersionRunsOnceAndAnUnchangedOneNever(t *testing.T) {
 	if got := strings.Join(h.lines("applied"), " "); got != "v1 v2" {
 		t.Fatalf("applied %q", got)
 	}
-	if got := h.lines("env"); len(got) != 2 || got[0] != h.server.URL || got[1] != token {
-		t.Fatalf("the script saw %q", got)
-	}
 	state, _ := ReadState(h.config.StateDir)
 	if state.Playbooks[first].Version != second || state.Playbooks[first].Result != "ok" {
 		t.Fatalf("%+v", state.Playbooks[first])
@@ -190,8 +173,8 @@ func TestANewVersionRunsOnceAndAnUnchangedOneNever(t *testing.T) {
 
 func TestAScriptThatDoesNotVerifyNeverRuns(t *testing.T) {
 	h := newHarness(t, first)
-	h.config.PublicKey = h.platform.signer.publicKey()
-	forger := newSigner(t)
+	h.config.PublicKey = h.platform.signer.PublicKey()
+	forger := minisigntest.New()
 	h.platform.forger = &forger
 	h.platform.publish(first, first, h.appending("forged"))
 
@@ -289,7 +272,7 @@ func TestAPinnedKeyIsNotSilentlyReplaced(t *testing.T) {
 	h.platform.publish(first, first, h.appending("v1"))
 	h.pass()
 
-	h.config.PublicKey = newSigner(t).publicKey()
+	h.config.PublicKey = minisigntest.New().PublicKey()
 	_, _, err := Open(context.Background(), h.config)
 
 	if err == nil {
@@ -303,7 +286,7 @@ func TestInstallKeepsTheTokenOutOfTheUnit(t *testing.T) {
 	os.WriteFile(binary, []byte("binary"), 0o755)
 
 	paths, err := Install{
-		Root: root, Binary: binary, Server: "https://api.example.com", Token: "ssmt_secret",
+		Root: root, Binary: binary, Server: "https://api.example.com", Token: "ssmt_secret", PublicKey: minisigntest.New().PublicKey(),
 		Playbooks: []string{first}, Interval: 5 * time.Minute, RetryAfter: time.Hour,
 	}.Apply()
 
@@ -320,5 +303,64 @@ func TestInstallKeepsTheTokenOutOfTheUnit(t *testing.T) {
 	}
 	if !strings.Contains(string(unit), "KillMode=mixed") {
 		t.Fatal("stopping the unit would kill a running script")
+	}
+}
+
+func TestFollowingRefusesAnotherPlaybooksScriptAndKeepsANewerVersion(t *testing.T) {
+	h := newHarness(t, first)
+	third := "0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"
+
+	h.platform.publishAs(first, minisigntest.Script{Playbook: second, Version: third, Number: 9}, h.appending("foreign"))
+	foreign := h.pass()
+	h.platform.publishAs(first, minisigntest.Script{Playbook: first, Version: second, Number: 2}, h.appending("v2"))
+	h.pass()
+	h.platform.publishAs(first, minisigntest.Script{Playbook: first, Version: first, Number: 1}, h.appending("v1"))
+	h.pass()
+	held, _ := ReadState(h.config.StateDir)
+	h.platform.publishAs(first, minisigntest.Script{Playbook: first, Version: second, Number: 2}, h.appending("v2"))
+	h.pass()
+
+	if foreign == nil {
+		t.Fatal("another playbook's script was accepted")
+	}
+	if got := strings.Join(h.lines("applied"), " "); got != "v2" {
+		t.Fatalf("applied %q", got)
+	}
+	if entry := held.Playbooks[first]; entry.Version != second || entry.Held != first {
+		t.Fatalf("%+v", entry)
+	}
+	state, _ := ReadState(h.config.StateDir)
+	if entry := state.Playbooks[first]; entry.Held != "" || entry.Number != 2 {
+		t.Fatalf("%+v", entry)
+	}
+}
+
+func TestTheReportGoesOutFromTheAgentAndTheCredentialNeverReachesTheScript(t *testing.T) {
+	h := newHarness(t, first)
+	h.platform.publish(first, second, fmt.Sprintf(`env > %[1]s/env
+stat -c %%a "$SCRIPTSH_REPORT_FILE" > %[1]s/mode
+printf '%%s' 'status=ok&step=2&total=2&os=debian-12&drifted=1,2&packages=nginx=1.22%%2Bdfsg,curl=7.88&smuggled=1' > "$SCRIPTSH_REPORT_FILE"
+`, h.work))
+
+	if err := h.pass(); err != nil {
+		t.Fatal(err)
+	}
+
+	env, _ := os.ReadFile(filepath.Join(h.work, "env"))
+	if strings.Contains(string(env), token) || strings.Contains(string(env), "SCRIPTSH_REPORT=") {
+		t.Fatalf("the script saw the credential or the report address:\n%s", env)
+	}
+	if got := h.lines("mode"); len(got) != 1 || got[0] != "600" {
+		t.Fatalf("report file mode %v", got)
+	}
+	if len(h.platform.reports) != 1 {
+		t.Fatalf("%d reports", len(h.platform.reports))
+	}
+	sent := h.platform.reports[0]
+	if sent.path != "/pull/"+second+"/runs" || sent.bearer != "Bearer "+token {
+		t.Fatalf("%+v", sent)
+	}
+	if sent.query.Get("packages") != "nginx=1.22+dfsg,curl=7.88" || sent.query.Get("drifted") != "1,2" || sent.query.Has("smuggled") {
+		t.Fatalf("%v", sent.query)
 	}
 }

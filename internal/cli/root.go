@@ -22,11 +22,12 @@ func (e ExitCode) Error() string {
 }
 
 type app struct {
-	server string
-	dir    config.Dir
-	in     *bufio.Reader
-	out    io.Writer
-	errOut io.Writer
+	server   string
+	insecure bool
+	dir      config.Dir
+	in       *bufio.Reader
+	out      io.Writer
+	errOut   io.Writer
 }
 
 func (a *app) client() (*api.Client, error) {
@@ -38,7 +39,11 @@ func (a *app) client() (*api.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return api.New(settings.ServerOr(a.server, session), a.dir), nil
+	server := settings.ServerOr(a.server, session)
+	if err := api.CheckServer(server, a.insecure); err != nil {
+		return nil, err
+	}
+	return api.New(server, a.dir), nil
 }
 
 func (a *app) prompt(label string) (string, error) {
@@ -76,6 +81,7 @@ func Execute(args []string) int {
 		Version:       api.BuildVersion,
 	}
 	root.PersistentFlags().StringVar(&state.server, "server", "", "API origin, e.g. https://api.example.com (default: SCRIPTSH_SERVER, then the one you signed in to)")
+	root.PersistentFlags().BoolVar(&state.insecure, "insecure", false, "allow a plain http:// server other than localhost (tokens and scripts travel unencrypted)")
 	root.AddCommand(
 		loginCommand(state),
 		logoutCommand(state),

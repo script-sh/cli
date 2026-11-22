@@ -16,7 +16,9 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/script-sh/cli/internal/agent"
+	"github.com/script-sh/cli/internal/api"
 	"github.com/script-sh/cli/internal/facts"
+	"github.com/script-sh/cli/internal/minisign"
 )
 
 type agentFlags struct {
@@ -113,6 +115,7 @@ func agentRunCommand(a *app) *cobra.Command {
 			defer stop()
 			follower, release, err := agent.Open(ctx, agent.Config{
 				Server:     client.Server,
+				Insecure:   a.insecure,
 				Token:      token,
 				Playbooks:  flags.playbooks,
 				Interval:   flags.interval,
@@ -155,7 +158,7 @@ func agentRunCommand(a *app) *cobra.Command {
 func agentInstallCommand(a *app) *cobra.Command {
 	var flags agentFlags
 	var enrolAs enrolFlags
-	var root string
+	var root, keyID string
 	command := &cobra.Command{
 		Use:   "install",
 		Short: "Install the agent as a systemd service (root)",
@@ -164,13 +167,22 @@ func agentInstallCommand(a *app) *cobra.Command {
 Copies this binary to /usr/local/bin/scriptsh, writes the machine token (from
 SCRIPTSH_TOKEN or a prompt) to /etc/scriptsh/agent.token, the --env-file to
 /etc/scriptsh/agent.env, and the unit scriptsh-agent.service, then enables and
-starts it.`,
+starts it.
+
+The signing key is never trusted on first use here: pass --public-key (the line
+the web app shows) or --key-id (the server's key must have that id). Compare the
+printed key id with the web app's.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			client, err := a.client()
 			if err != nil {
 				return err
 			}
+			publicKey, err := installKey(cmd.Context(), client, flags.publicKey, keyID)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(a.out, "Signing key %s: the agent runs only what it signed.\n", publicKey.id)
 			stateDir := agent.PathsUnder(root).OnDisk
 			state, err := agent.ReadState(stateDir)
 			if err != nil {
@@ -200,9 +212,10 @@ starts it.`,
 				Root:       root,
 				Binary:     binary,
 				Server:     client.Server,
+				Insecure:   a.insecure,
 				Enrolled:   true,
 				Playbooks:  flags.playbooks,
-				PublicKey:  flags.publicKey,
+				PublicKey:  publicKey.text,
 				EnvFile:    flags.envFile,
 				Interval:   flags.interval,
 				RetryAfter: flags.retryAfter,
@@ -218,9 +231,39 @@ starts it.`,
 	}
 	flags.bind(command)
 	enrolAs.bind(command)
+	command.Flags().StringVar(&keyID, "key-id", "", "the id of the server's signing key, as the web app shows it (instead of --public-key)")
 	command.Flags().StringVar(&root, "root", "/", "install under this directory instead of / (no systemctl)")
 	_ = command.Flags().MarkHidden("root")
 	return command
+}
+
+type pinnedKey struct {
+	id   string
+	text string
+}
+
+func installKey(ctx context.Context, client *api.Client, publicKey, keyID string) (pinnedKey, error) {
+	if publicKey == "" && keyID == "" {
+		return pinnedKey{}, errors.New("pass --public-key or --key-id: the agent does not trust a signing key on first use")
+	}
+	if publicKey == "" {
+		served, err := client.SigningKey(ctx)
+		if err != nil {
+			return pinnedKey{}, err
+		}
+		if !served.Enabled || served.PublicKey == nil {
+			return pinnedKey{}, errors.New("this server does not sign scripts, and the agent runs nothing unsigned")
+		}
+		publicKey = *served.PublicKey
+	}
+	key, err := minisign.ParsePublicKey(publicKey)
+	if err != nil {
+		return pinnedKey{}, err
+	}
+	if keyID != "" && !strings.EqualFold(strings.TrimSpace(keyID), key.IDString()) {
+		return pinnedKey{}, fmt.Errorf("the signing key is %s, not %s", key.IDString(), keyID)
+	}
+	return pinnedKey{id: key.IDString(), text: strings.TrimSpace(publicKey)}, nil
 }
 
 func agentUninstallCommand(a *app) *cobra.Command {
@@ -276,7 +319,11 @@ func agentStatusCommand(a *app) *cobra.Command {
 				if check == "" {
 					check = "-"
 				}
-				fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", id, version, orDash(f.Result), ago(f.RanAt), check, ago(f.SeenAt), f.Problem)
+				problem := f.Problem
+				if f.Held != "" {
+					problem = strings.TrimSpace("held: the latest link serves the older " + f.Held + " " + problem)
+				}
+				fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", id, version, orDash(f.Result), ago(f.RanAt), check, ago(f.SeenAt), problem)
 			}
 			return table.Flush()
 		},

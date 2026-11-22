@@ -32,6 +32,7 @@ type Variable struct {
 
 type Config struct {
 	Server     string
+	Insecure   bool
 	Token      string
 	Playbooks  []string
 	Interval   time.Duration
@@ -68,6 +69,9 @@ func Open(ctx context.Context, config Config) (*Agent, func(), error) {
 		}
 	}
 	config.Server = strings.TrimRight(config.Server, "/")
+	if err := api.CheckServer(config.Server, config.Insecure); err != nil {
+		return nil, nil, err
+	}
 	if config.Bash == "" {
 		config.Bash = "bash"
 	}
@@ -308,17 +312,31 @@ func (a *Agent) tick(ctx context.Context, id string) error {
 		return err
 	}
 	signed, err := minisign.Verify(a.key, body, string(signature))
+	if err == nil && signed.Playbook != strings.ToLower(id) {
+		err = fmt.Errorf("the script is signed for playbook %s", signed.Playbook)
+	}
 	if err != nil {
 		followed.Problem = "refused: " + err.Error()
 		_ = a.commit(id, followed)
 		return fmt.Errorf("refusing version (ETag %s): %w", etag, err)
 	}
+	switch {
+	case signed.Number < followed.Number:
+		if followed.Held != signed.Version {
+			a.logf(id, "held: the latest link serves version %s (number %d), older than %s (number %d) applied here; keeping that one", signed.Version, signed.Number, followed.Version, followed.Number)
+		}
+		followed.ETag, followed.Held, followed.SeenAt = etag, signed.Version, now
+		return a.between(id, followed, now)
+	case signed.Version == followed.Version && signed.SHA256 == followed.SHA256:
+		followed.ETag, followed.Held, followed.SeenAt, followed.Problem = etag, "", now, ""
+		return a.between(id, followed, now)
+	}
 	if err := a.store.keepScript(id, body, string(signature)); err != nil {
 		return err
 	}
-	followed.ETag, followed.Version, followed.SHA256 = etag, signed.Version, signed.SHA256
+	followed.ETag, followed.Version, followed.Number, followed.SHA256, followed.Held = etag, signed.Version, signed.Number, signed.SHA256, ""
 	followed.SeenAt, followed.Check, followed.CheckedAt, followed.Problem = now, "", time.Time{}, ""
-	a.logf(id, "new version %s", signed.Version)
+	a.logf(id, "new version %s (number %d)", signed.Version, signed.Number)
 	return a.apply(id, followed, body)
 }
 
@@ -355,14 +373,17 @@ func (a *Agent) verifiedKept(id string, followed *Followed) ([]byte, error) {
 		return nil, fmt.Errorf("the kept script is missing: %w", err)
 	}
 	signed, err := minisign.Verify(a.key, script, signature)
-	if err != nil || signed.SHA256 != followed.SHA256 {
+	if err == nil && (signed.SHA256 != followed.SHA256 || signed.Playbook != strings.ToLower(id)) {
+		err = errors.New("it is not the version this playbook applied")
+	}
+	if err != nil {
 		return nil, fmt.Errorf("the kept script does not verify; it waits for the next version: %v", err)
 	}
 	return script, nil
 }
 
 func (a *Agent) apply(id string, followed *Followed, script []byte) error {
-	code, err := a.execute(id, script, "run", false)
+	code, err := a.execute(id, followed.Version, script, "run", false)
 	followed.RanAt, followed.ExitCode = a.config.Now(), code
 	if err != nil || code != 0 {
 		followed.Result = "failed"
@@ -381,7 +402,7 @@ func (a *Agent) apply(id string, followed *Followed, script []byte) error {
 }
 
 func (a *Agent) check(id string, followed *Followed, script []byte) error {
-	code, err := a.execute(id, script, "check", true)
+	code, err := a.execute(id, followed.Version, script, "check", true)
 	followed.CheckedAt = a.config.Now()
 	switch {
 	case err == nil && code == 0:
@@ -412,19 +433,18 @@ func (a *Agent) environment(check bool, extra []string) []string {
 	for _, variable := range a.config.Variables {
 		env = append(env, variable.Name+"="+variable.Value)
 	}
-	env = append(env, "SCRIPTSH_REPORT="+a.config.Server, "SCRIPTSH_TOKEN="+a.bearer)
 	if check {
 		env = append(env, "SCRIPTSH_CHECK=1")
 	}
 	return append(env, extra...)
 }
 
-func (a *Agent) execute(id string, script []byte, kind string, check bool) (int, error) {
-	code, _, err := a.executeWith(id, script, kind, check, nil)
+func (a *Agent) execute(id, version string, script []byte, kind string, check bool) (int, error) {
+	code, _, err := a.executeWith(id, version, script, kind, check, nil)
 	return code, err
 }
 
-func (a *Agent) executeWith(id string, script []byte, kind string, check bool, extra []string) (int, string, error) {
+func (a *Agent) executeWith(id, version string, script []byte, kind string, check bool, extra []string) (int, string, error) {
 	a.running.Lock()
 	defer a.running.Unlock()
 	logFile, err := a.store.newLog(id, kind, a.config.Now())
@@ -432,7 +452,15 @@ func (a *Agent) executeWith(id string, script []byte, kind string, check bool, e
 		return -1, "", err
 	}
 	defer logFile.Close()
-	code, err := a.runLogged(id, script, check, extra, logFile)
+	report, err := a.store.newReport()
+	if err != nil {
+		return -1, logFile.Name(), err
+	}
+	defer os.Remove(report)
+	code, err := a.runLogged(id, script, check, append(extra, "SCRIPTSH_REPORT_FILE="+report), logFile)
+	if err == nil {
+		a.sendReport(id, version, report)
+	}
 	return code, logFile.Name(), err
 }
 

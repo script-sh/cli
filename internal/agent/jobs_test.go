@@ -13,21 +13,26 @@ import (
 	"time"
 
 	"github.com/script-sh/cli/internal/facts"
+	"github.com/script-sh/cli/internal/minisign/minisigntest"
 )
 
 const (
 	jobVersion = "0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a60"
+	machineID  = "0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a90"
+	jobID      = "0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a70"
 	lease      = "lease-1"
 )
 
 type queuedJob struct {
-	id   string
-	kind string
+	id     string
+	kind   string
+	tamper func(*minisigntest.Job)
 }
 
 type jobServer struct {
 	mu        sync.Mutex
 	inner     *platform
+	notAfter  int64
 	noChannel bool
 	downFor   int
 	queue     []queuedJob
@@ -43,7 +48,7 @@ func (j *jobServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/api/v1/agent/enroll":
 		j.mu.Unlock()
 		w.WriteHeader(http.StatusCreated)
-		io.WriteString(w, `{"machine_id": "m-1", "credential": "ssmc_issued"}`)
+		io.WriteString(w, `{"machine_id": "`+machineID+`", "credential": "ssmc_issued"}`)
 	case r.URL.Path == "/api/v1/agent/heartbeat":
 		j.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
@@ -64,8 +69,16 @@ func (j *jobServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		next := j.queue[0]
 		j.queue = j.queue[1:]
-		fmt.Fprintf(w, `{"job": {"id": %q, "kind": %q, "version_id": %q, "playbook_id": %q}, "lease": %q}`,
-			next.id, next.kind, jobVersion, first, lease)
+		signed := minisigntest.Job{Job: next.id, Machine: machineID, Kind: next.kind, Version: jobVersion, NotAfter: j.notAfter}
+		signature := ""
+		if next.tamper != nil {
+			next.tamper(&signed)
+		}
+		if signed.Job != "" {
+			signature = j.inner.signer.SignJob(signed)
+		}
+		fmt.Fprintf(w, `{"job": {"id": %q, "kind": %q, "version_id": %q, "playbook_id": %q}, "lease": %q, "job_signature": %q}`,
+			next.id, next.kind, jobVersion, first, lease, signature)
 	case strings.HasPrefix(r.URL.Path, "/api/v1/agent/jobs/"):
 		defer j.mu.Unlock()
 		var body map[string]any
@@ -95,7 +108,7 @@ func (j *jobServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func enrolledHarness(t *testing.T) (*harness, *jobServer) {
 	t.Helper()
 	h := newHarness(t)
-	jobs := &jobServer{inner: h.platform}
+	jobs := &jobServer{inner: h.platform, notAfter: h.clock.Add(2 * time.Minute).Unix()}
 	server := httptest.NewServer(jobs)
 	t.Cleanup(server.Close)
 	h.config.Server = server.URL
@@ -130,7 +143,7 @@ echo 'step 2 ran 1' >> "$SCRIPTSH_STATUS_FILE"
 echo printed
 exit 3
 `, h.work))
-	jobs.queue = []queuedJob{{id: "job-1", kind: "check"}}
+	jobs.queue = []queuedJob{{id: jobID, kind: "check"}}
 
 	if err := h.pass(); err != nil {
 		t.Fatal(err)
@@ -155,7 +168,7 @@ exit 3
 func TestAJobOfAKindThisAgentDoesNotKnowRunsNothing(t *testing.T) {
 	h, jobs := enrolledHarness(t)
 	h.platform.publish(jobVersion, first, h.appending("applied"))
-	jobs.queue = []queuedJob{{id: "job-1", kind: "plan"}}
+	jobs.queue = []queuedJob{{id: jobID, kind: "plan"}}
 
 	h.pass()
 
@@ -171,7 +184,7 @@ func TestAJobOfAKindThisAgentDoesNotKnowRunsNothing(t *testing.T) {
 func TestASignatureForAnotherVersionRunsNothing(t *testing.T) {
 	h, jobs := enrolledHarness(t)
 	h.platform.publish(jobVersion, second, h.appending("ran"))
-	jobs.queue = []queuedJob{{id: "job-1", kind: "apply"}}
+	jobs.queue = []queuedJob{{id: jobID, kind: "apply"}}
 
 	h.pass()
 
@@ -194,7 +207,7 @@ func TestAFinalPullRefusalFinishesAndATransientOneIsRetried(t *testing.T) {
 		t.Run(fmt.Sprint(c.fails), func(t *testing.T) {
 			h, jobs := enrolledHarness(t)
 			h.platform.publish(jobVersion, jobVersion, h.appending("ran"))
-			jobs.queue = []queuedJob{{id: "job-1", kind: "apply"}}
+			jobs.queue = []queuedJob{{id: jobID, kind: "apply"}}
 			jobs.pullFails = c.fails
 
 			h.pass()
@@ -215,7 +228,7 @@ func TestALostLeaseStopsReportingButLetsTheScriptFinish(t *testing.T) {
 	t.Cleanup(func() { jobProgressEvery = 30 * time.Second })
 	h, jobs := enrolledHarness(t)
 	h.platform.publish(jobVersion, jobVersion, "sleep 0.2\n"+h.appending("done"))
-	jobs.queue = []queuedJob{{id: "job-1", kind: "apply"}}
+	jobs.queue = []queuedJob{{id: jobID, kind: "apply"}}
 	jobs.leaseLost = true
 
 	h.pass()
@@ -245,7 +258,7 @@ func TestAnUnreachableServerIsAskedAgainWithinSecondsNotAfterTheInterval(t *test
 	t.Cleanup(func() { jobBackoffFirst, jobBackoffMost = first, most })
 	h.platform.publish(jobVersion, jobVersion, "exit 0\n")
 	jobs.downFor = 3
-	jobs.queue = []queuedJob{{id: "job-1", kind: "apply"}}
+	jobs.queue = []queuedJob{{id: jobID, kind: "apply"}}
 	agent, release, err := Open(context.Background(), h.config)
 	if err != nil {
 		t.Fatal(err)
@@ -272,4 +285,38 @@ func TestAnUnreachableServerIsAskedAgainWithinSecondsNotAfterTheInterval(t *test
 	<-done
 
 	jobs.lastFinish(t)
+}
+
+func TestOnlyAJobSignedForThisMachineKindAndVersionRuns(t *testing.T) {
+	other := "0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4aff"
+	for _, c := range []struct {
+		name   string
+		tamper func(*minisigntest.Job)
+		runs   bool
+	}{
+		{"signed as claimed", nil, true},
+		{"within the clock skew", func(j *minisigntest.Job) { j.NotAfter -= int64((6 * time.Minute).Seconds()) }, true},
+		{"unsigned", func(j *minisigntest.Job) { j.Job = "" }, false},
+		{"another job", func(j *minisigntest.Job) { j.Job = other }, false},
+		{"another machine", func(j *minisigntest.Job) { j.Machine = other }, false},
+		{"another kind", func(j *minisigntest.Job) { j.Kind = "check" }, false},
+		{"another version", func(j *minisigntest.Job) { j.Version = other }, false},
+		{"expired beyond the skew", func(j *minisigntest.Job) { j.NotAfter -= int64((8 * time.Minute).Seconds()) }, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h, jobs := enrolledHarness(t)
+			h.platform.publish(jobVersion, jobVersion, h.appending("ran"))
+			jobs.queue = []queuedJob{{id: jobID, kind: "apply", tamper: c.tamper}}
+
+			h.pass()
+
+			ran := strings.Join(h.lines("applied"), " ") == "ran"
+			if ran != c.runs {
+				t.Fatalf("ran: %v", ran)
+			}
+			if finish := jobs.lastFinish(t); !c.runs && finish["error"] == nil {
+				t.Fatalf("%+v", finish)
+			}
+		})
+	}
 }
