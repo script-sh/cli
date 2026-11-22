@@ -141,6 +141,7 @@ those jobs and reports each step.
 | **G20** | The script runs under the **same machine-wide run lock** as following (G6), with G5's environment, `SCRIPTSH_CHECK=1` for a check, and `SCRIPTSH_STATUS_FILE` = an absolute file in the state directory. The job loop does not ask for another job while one runs | One script at a time on a machine, whichever loop started it (C12) |
 | **G21** | While it runs, every 30 s the agent sends `progress` with the `step` lines read since the last one (the lease is 2 min). `finish` sends the exit code, the remaining lines (the first per step index), and the last 256 KiB of the run's output; a `422` on `finish` is retried once without the log. A `409 lease_lost` stops reporting that job; the script is still allowed to finish (G11) | The server requeues a job whose lease lapses; a stalled agent must not write into the next attempt, and a half-applied step is worse than a late one |
 | **G22** | Each job's output is a run log like any other, under the playbook's logs (`job-apply`, `job-check`) | `journalctl` and `agent status` stay the places an operator looks |
+| **G23** | A job of any kind but `apply` or `check` runs nothing: the agent finishes it at once with *this agent does not know the job kind <kind>*, before fetching anything | Until this rule every kind that was not `check` ran as an apply, so a new read-only kind (a plan, `monolith/docs/SERVER_PLAN_SPEC.md`) would have changed machines on an older agent |
 
 As built (jobs):
 

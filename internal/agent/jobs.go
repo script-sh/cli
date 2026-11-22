@@ -174,6 +174,10 @@ func (a *Agent) runJob(ctx context.Context, claimed *claimedJob) error {
 	job := claimed.Job
 	label := "job " + job.ID
 	a.logf(label, "%s version %s", job.Kind, job.VersionID)
+	if job.Kind != "apply" && job.Kind != "check" {
+		a.logf(label, "not run: this agent does not know the job kind %q", job.Kind)
+		return a.finishJob(ctx, claimed, nil, "this agent does not know the job kind "+job.Kind, nil, "")
+	}
 	script, err := a.fetchJob(ctx, claimed)
 	if errors.Is(err, errLeaseLost) {
 		return err

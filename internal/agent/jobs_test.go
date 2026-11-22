@@ -152,6 +152,22 @@ exit 3
 	}
 }
 
+func TestAJobOfAKindThisAgentDoesNotKnowRunsNothing(t *testing.T) {
+	h, jobs := enrolledHarness(t)
+	h.platform.publish(jobVersion, first, h.appending("applied"))
+	jobs.queue = []queuedJob{{id: "job-1", kind: "plan"}}
+
+	h.pass()
+
+	if got := h.lines("applied"); got != nil {
+		t.Fatalf("a plan job applied %q", got)
+	}
+	finish := jobs.lastFinish(t)
+	if _, hasCode := finish["exit_code"]; hasCode || !strings.Contains(fmt.Sprint(finish["error"]), "plan") {
+		t.Fatalf("%+v", finish)
+	}
+}
+
 func TestASignatureForAnotherVersionRunsNothing(t *testing.T) {
 	h, jobs := enrolledHarness(t)
 	h.platform.publish(jobVersion, second, h.appending("ran"))
