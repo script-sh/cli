@@ -40,16 +40,17 @@ var (
 	jobProgressEvery = 30 * time.Second
 	jobRetryFor      = 10 * time.Minute
 	transientPause   = 15 * time.Second
+	jobClockSkew     = 5 * time.Minute
 )
 
 type claimedJob struct {
 	Job struct {
-		ID         string `json:"id"`
-		Kind       string `json:"kind"`
-		VersionID  string `json:"version_id"`
-		PlaybookID string `json:"playbook_id"`
+		ID        string `json:"id"`
+		Kind      string `json:"kind"`
+		VersionID string `json:"version_id"`
 	} `json:"job"`
-	Lease string `json:"lease"`
+	Lease     string `json:"lease"`
+	Signature string `json:"job_signature"`
 }
 
 type stepLine struct {
@@ -178,7 +179,11 @@ func (a *Agent) runJob(ctx context.Context, claimed *claimedJob) error {
 		a.logf(label, "not run: this agent does not know the job kind %q", job.Kind)
 		return a.finishJob(ctx, claimed, nil, "this agent does not know the job kind "+job.Kind, nil, "")
 	}
-	script, err := a.fetchJob(ctx, claimed)
+	if err := a.verifyJob(claimed); err != nil {
+		a.logf(label, "not run: %v", err)
+		return a.finishJob(ctx, claimed, nil, err.Error(), nil, "")
+	}
+	script, signed, err := a.fetchJob(ctx, claimed)
 	if errors.Is(err, errLeaseLost) {
 		return err
 	}
@@ -194,7 +199,7 @@ func (a *Agent) runJob(ctx context.Context, claimed *claimedJob) error {
 	steps := &stepReader{path: statusFile, sent: map[int]bool{}}
 	reporting, stop := a.reportProgress(claimed, steps)
 	code, logPath, runErr := a.executeWith(
-		job.PlaybookID, script, "job-"+job.Kind, job.Kind == "check",
+		signed.Playbook, signed.Version, script, "job-"+job.Kind, job.Kind == "check",
 		[]string{"SCRIPTSH_STATUS_FILE=" + statusFile},
 	)
 	stop()
@@ -209,24 +214,51 @@ func (a *Agent) runJob(ctx context.Context, claimed *claimedJob) error {
 	return a.finishJob(ctx, claimed, &code, "", steps.unsent(), logPath)
 }
 
-func (a *Agent) fetchJob(ctx context.Context, claimed *claimedJob) ([]byte, error) {
+func (a *Agent) verifyJob(claimed *claimedJob) error {
+	if claimed.Signature == "" {
+		return errors.New("the job is not signed")
+	}
+	signed, err := minisign.VerifyJob(a.key, claimed.Signature)
+	if err != nil {
+		return fmt.Errorf("the job's signature does not verify: %w", err)
+	}
+	a.saving.Lock()
+	machine := a.state.MachineID
+	a.saving.Unlock()
+	job := claimed.Job
+	switch {
+	case signed.Job != job.ID:
+		return fmt.Errorf("the job's signature is for job %s", signed.Job)
+	case signed.Machine != machine:
+		return fmt.Errorf("the job is signed for machine %s, and this is %s", signed.Machine, machine)
+	case signed.Kind != job.Kind:
+		return fmt.Errorf("the job is signed as %s, not %s", signed.Kind, job.Kind)
+	case signed.Version != job.VersionID:
+		return fmt.Errorf("the job is signed for version %s, not %s", signed.Version, job.VersionID)
+	case !a.config.Now().Before(time.Unix(signed.NotAfter, 0).Add(jobClockSkew)):
+		return fmt.Errorf("the job's signature expired at %s", time.Unix(signed.NotAfter, 0).UTC().Format(time.RFC3339))
+	}
+	return nil
+}
+
+func (a *Agent) fetchJob(ctx context.Context, claimed *claimedJob) ([]byte, minisign.Signature, error) {
 	version := url.PathEscape(claimed.Job.VersionID)
 	script, err := a.pullFinal(ctx, claimed, "/pull/"+version)
 	if err != nil {
-		return nil, err
+		return nil, minisign.Signature{}, err
 	}
 	signature, err := a.pullFinal(ctx, claimed, "/pull/"+version+"/signature")
 	if err != nil {
-		return nil, err
+		return nil, minisign.Signature{}, err
 	}
 	signed, err := minisign.Verify(a.key, script, string(signature))
 	if err != nil {
-		return nil, fmt.Errorf("the signature does not verify: %w", err)
+		return nil, minisign.Signature{}, fmt.Errorf("the signature does not verify: %w", err)
 	}
 	if signed.Version != claimed.Job.VersionID {
-		return nil, fmt.Errorf("the signature is for version %s, not %s", signed.Version, claimed.Job.VersionID)
+		return nil, minisign.Signature{}, fmt.Errorf("the signature is for version %s, not %s", signed.Version, claimed.Job.VersionID)
 	}
-	return script, nil
+	return script, signed, nil
 }
 
 func (a *Agent) pullFinal(ctx context.Context, claimed *claimedJob, path string) ([]byte, error) {

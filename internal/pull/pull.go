@@ -20,7 +20,9 @@ const maxScriptBytes = 16 << 20
 
 type Script struct {
 	Bytes    []byte
+	Playbook string
 	Version  string
+	Number   int
 	SHA256   string
 	Verified bool
 }
@@ -56,8 +58,8 @@ func (f Fetcher) resolve(ctx context.Context, id string) string {
 	return playbook.CurrentVersion.ID
 }
 
-func (f Fetcher) Fetch(ctx context.Context, id string) (Script, error) {
-	id = f.resolve(ctx, id)
+func (f Fetcher) Fetch(ctx context.Context, asked string) (Script, error) {
+	id := f.resolve(ctx, asked)
 	if !f.Verify {
 		fmt.Fprintln(f.Notice, "scriptsh: signature verification is OFF (--no-verify)")
 		body, err := f.get(ctx, "/pull/"+url.PathEscape(id))
@@ -86,7 +88,12 @@ func (f Fetcher) Fetch(ctx context.Context, id string) (Script, error) {
 	if err != nil {
 		return Script{}, fmt.Errorf("refusing the script: %w", err)
 	}
-	return Script{Bytes: body, Version: signed.Version, SHA256: signed.SHA256, Verified: true}, nil
+	if !strings.EqualFold(signed.Version, asked) && !strings.EqualFold(signed.Playbook, asked) {
+		return Script{}, fmt.Errorf("refusing the script: it is signed as version %s of playbook %s, and you asked for %s", signed.Version, signed.Playbook, asked)
+	}
+	return Script{
+		Bytes: body, Playbook: signed.Playbook, Version: signed.Version, Number: signed.Number, SHA256: signed.SHA256, Verified: true,
+	}, nil
 }
 
 func (f Fetcher) get(ctx context.Context, path string) ([]byte, error) {

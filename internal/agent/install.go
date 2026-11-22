@@ -20,6 +20,7 @@ type Install struct {
 	Root       string
 	Binary     string
 	Server     string
+	Insecure   bool
 	Token      string
 	Enrolled   bool
 	Playbooks  []string
@@ -65,6 +66,9 @@ func (i Install) unit(paths Paths, withEnv bool) string {
 		"--interval", i.Interval.String(),
 		"--retry-after", i.RetryAfter.String(),
 	}
+	if i.Insecure {
+		args = append(args, "--insecure")
+	}
 	if !i.Enrolled {
 		args = append(args, "--token-file", "/etc/scriptsh/agent.token")
 	}
@@ -80,9 +84,7 @@ func (i Install) unit(paths Paths, withEnv bool) string {
 	if withEnv {
 		args = append(args, "--env-file", "/etc/scriptsh/agent.env")
 	}
-	if i.PublicKey != "" {
-		args = append(args, "--public-key", i.PublicKey)
-	}
+	args = append(args, "--public-key", i.PublicKey)
 	for n, arg := range args {
 		args[n] = quoteUnitArg(arg)
 	}
@@ -156,6 +158,9 @@ func (i Install) Apply() (Paths, error) {
 	}
 	if len(i.Playbooks) == 0 && !i.Enrolled {
 		return Paths{}, errors.New("no playbooks to follow: pass --playbook <id>, or enrol the machine to take jobs")
+	}
+	if i.PublicKey == "" {
+		return Paths{}, errors.New("the agent needs the server's signing key: pass --public-key or --key-id")
 	}
 	live := i.Root == "" || i.Root == "/"
 	if live && os.Geteuid() != 0 {

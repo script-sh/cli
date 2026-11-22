@@ -31,7 +31,7 @@ func (f *fleetServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.WriteHeader(http.StatusCreated)
-		io.WriteString(w, `{"machine_id": "m-1", "credential": "ssmc_issued"}`)
+		io.WriteString(w, `{"machine_id": "`+machineID+`", "credential": "ssmc_issued"}`)
 	case "/api/v1/agent/heartbeat":
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -94,7 +94,7 @@ func TestAnEnrolledAgentUsesItsOwnCredentialAndSendsFactsOnlyWhenTheyChange(t *t
 		t.Fatalf("facts sent on beats %v: only the changed one should carry them", sent)
 	}
 	state, _ := ReadState(h.config.StateDir)
-	if !strings.Contains(state.Credential, "ssmc_") || state.MachineID != "m-1" {
+	if !strings.Contains(state.Credential, "ssmc_") || state.MachineID != machineID {
 		t.Fatalf("%+v", state)
 	}
 }

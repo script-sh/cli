@@ -18,7 +18,9 @@ const keptLogs = 20
 type Followed struct {
 	ETag      string    `json:"etag,omitempty"`
 	Version   string    `json:"version,omitempty"`
+	Number    int       `json:"number,omitempty"`
 	SHA256    string    `json:"sha256,omitempty"`
+	Held      string    `json:"held,omitempty"`
 	Result    string    `json:"result,omitempty"`
 	ExitCode  int       `json:"exit_code"`
 	RanAt     time.Time `json:"ran_at,omitzero"`
@@ -134,6 +136,21 @@ func (s store) keptScript(playbook string) ([]byte, string, error) {
 	}
 	signature, err := os.ReadFile(s.path("scripts", playbook+".sh.minisig"))
 	return script, string(signature), err
+}
+
+func (s store) newReport() (string, error) {
+	dir, err := filepath.Abs(s.path("reports"))
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	file, err := os.CreateTemp(dir, "run-*.query")
+	if err != nil {
+		return "", err
+	}
+	return file.Name(), file.Close()
 }
 
 func (s store) newLog(playbook, kind string, at time.Time) (*os.File, error) {

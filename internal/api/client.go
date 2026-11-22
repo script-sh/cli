@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
@@ -160,4 +161,28 @@ func (c *Client) Call(ctx context.Context, method, path string, query url.Values
 		}
 	}
 	return decode(resp, out)
+}
+
+func CheckServer(server string, insecure bool) error {
+	parsed, err := url.Parse(server)
+	if err != nil || parsed.Host == "" {
+		return fmt.Errorf("%q is not a server address", server)
+	}
+	switch {
+	case parsed.Scheme == "https":
+		return nil
+	case parsed.Scheme != "http":
+		return fmt.Errorf("%q is not an http(s) address", server)
+	case insecure || isLoopback(parsed.Hostname()):
+		return nil
+	}
+	return fmt.Errorf("refusing %s: plain http would expose the token and the script on the way; use https, or pass --insecure", server)
+}
+
+func isLoopback(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	address, err := netip.ParseAddr(host)
+	return err == nil && address.Unmap().IsLoopback()
 }
