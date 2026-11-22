@@ -32,12 +32,26 @@
   },
   "packageRules": [
     {
-      "description": "Every update of the week in one PR, majors included",
+      "description": "Every minor, patch and digest update of the week in one PR",
       "matchPackageNames": [
         "*"
       ],
       "groupName": "all dependencies",
-      "groupSlug": "all"
+      "groupSlug": "all",
+      "matchUpdateTypes": [
+        "minor",
+        "patch",
+        "digest",
+        "pin",
+        "pinDigest"
+      ]
+    },
+    {
+      "description": "A major waits for a tick on the dependency dashboard: toolchain majors break the build, not the code",
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "dependencyDashboardApproval": true
     }
   ],
   "postUpdateOptions": [
