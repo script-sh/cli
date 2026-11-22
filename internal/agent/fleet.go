@@ -117,6 +117,7 @@ func Enrol(ctx context.Context, e Enrolment) (string, error) {
 	}
 	state.Server = server
 	state.MachineID = enrolled.MachineID
+	state.MachineName = e.Name
 	state.Credential = enrolled.Credential
 	state.FactsHash = collected.Hash()
 	state.FactsSentAt = e.Now()

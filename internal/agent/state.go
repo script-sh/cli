@@ -34,6 +34,7 @@ type State struct {
 	Server      string               `json:"server"`
 	PublicKey   string               `json:"public_key,omitempty"`
 	MachineID   string               `json:"machine_id,omitempty"`
+	MachineName string               `json:"machine_name,omitempty"`
 	Credential  string               `json:"credential,omitempty"`
 	FactsHash   string               `json:"facts_hash,omitempty"`
 	FactsSentAt time.Time            `json:"facts_sent_at,omitzero"`

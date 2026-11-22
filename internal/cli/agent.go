@@ -1,10 +1,12 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -159,15 +161,19 @@ func agentInstallCommand(a *app) *cobra.Command {
 	var flags agentFlags
 	var enrolAs enrolFlags
 	var root, keyID string
+	var tokenStdin bool
 	command := &cobra.Command{
 		Use:   "install",
 		Short: "Install the agent as a systemd service (root)",
 		Long: `Install the agent as a systemd service (root).
 
-Copies this binary to /usr/local/bin/scriptsh, writes the machine token (from
-SCRIPTSH_TOKEN or a prompt) to /etc/scriptsh/agent.token, the --env-file to
-/etc/scriptsh/agent.env, and the unit scriptsh-agent.service, then enables and
-starts it.
+Copies this binary to /usr/local/bin/scriptsh, enrols the machine with a machine
+token (from --token-stdin, SCRIPTSH_TOKEN or a prompt), copies the --env-file to
+/etc/scriptsh/agent.env, and writes the unit scriptsh-agent.service, then enables
+and starts it. --token-stdin reads the token as one line of stdin, so it is never
+on a command line:
+
+  printf '%s\n' "$token" | sudo scriptsh agent install --key-id <id> --token-stdin
 
 The signing key is never trusted on first use here: pass --public-key (the line
 the web app shows) or --key-id (the server's key must have that id). Compare the
@@ -176,6 +182,9 @@ printed key id with the web app's.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			client, err := a.client()
 			if err != nil {
+				return err
+			}
+			if err := agent.ServiceManagerReady(root); err != nil {
 				return err
 			}
 			publicKey, err := installKey(cmd.Context(), client, flags.publicKey, keyID)
@@ -188,8 +197,11 @@ printed key id with the web app's.`,
 			if err != nil {
 				return err
 			}
+			if err := agent.AlreadyConnected(*state, tokenStdin); err != nil {
+				return err
+			}
 			if state.Credential == "" {
-				token, err := a.machineTokenOrPrompt()
+				token, err := a.installToken(tokenStdin)
 				if err != nil {
 					return err
 				}
@@ -231,6 +243,7 @@ printed key id with the web app's.`,
 	}
 	flags.bind(command)
 	enrolAs.bind(command)
+	command.Flags().BoolVar(&tokenStdin, "token-stdin", false, "read the machine token from stdin, one line (instead of SCRIPTSH_TOKEN or a prompt)")
 	command.Flags().StringVar(&keyID, "key-id", "", "the id of the server's signing key, as the web app shows it (instead of --public-key)")
 	command.Flags().StringVar(&root, "root", "/", "install under this directory instead of / (no systemctl)")
 	_ = command.Flags().MarkHidden("root")
@@ -404,6 +417,25 @@ func (a *app) machineTokenOrPrompt() (string, error) {
 	}
 	token, err := a.secret("Machine token (ssmt_…): ")
 	return strings.TrimSpace(token), err
+}
+
+func (a *app) installToken(fromStdin bool) (string, error) {
+	if !fromStdin {
+		return a.machineTokenOrPrompt()
+	}
+	return tokenLine(a.in)
+}
+
+func tokenLine(in *bufio.Reader) (string, error) {
+	line, err := in.ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", fmt.Errorf("reading the machine token from stdin: %w", err)
+	}
+	token := strings.TrimSpace(line)
+	if token == "" {
+		return "", errors.New("--token-stdin: stdin held no machine token")
+	}
+	return token, nil
 }
 
 func agentEnrolCommand(a *app) *cobra.Command {

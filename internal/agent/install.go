@@ -152,6 +152,34 @@ func systemctl(args ...string) error {
 	return nil
 }
 
+func ServiceManagerReady(root string) error {
+	if root != "" && root != "/" {
+		return nil
+	}
+	return serviceManagerAt("/run/systemd/system", exec.LookPath)
+}
+
+func serviceManagerAt(runDir string, lookPath func(string) (string, error)) error {
+	info, err := os.Stat(runDir)
+	if err == nil && info.IsDir() {
+		if _, err := lookPath("systemctl"); err == nil {
+			return nil
+		}
+	}
+	return errors.New("this server does not run systemd, and the agent installs as a systemd service: run `scriptsh agent run` under your own init system instead")
+}
+
+func AlreadyConnected(state State, tokenGiven bool) error {
+	if state.Credential == "" || !tokenGiven {
+		return nil
+	}
+	name := ""
+	if state.MachineName != "" {
+		name = " (" + state.MachineName + ")"
+	}
+	return fmt.Errorf("this server is already connected as machine %s%s; to move it, run: sudo scriptsh agent enroll --replace", state.MachineID, name)
+}
+
 func (i Install) Apply() (Paths, error) {
 	if !i.Enrolled && !strings.HasPrefix(i.Token, "ssmt_") {
 		return Paths{}, errors.New("the agent needs a machine token (ssmt_…); create one in the workspace's Settings → Machine tokens")
