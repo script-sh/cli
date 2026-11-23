@@ -27,5 +27,19 @@ scriptsh rollback <playbook id> --to 3                   # restore v3 as the new
   polls, verifies, applies new versions and reports to the Machines tab (`journalctl -u
   scriptsh-agent`, `sudo scriptsh agent status`).
 - On a server or in CI, set `SCRIPTSH_TOKEN` to a machine token (`ssmt_…`) and skip `login`.
+- One command sets a server up from the API's installer: `curl -fsSL https://api.example.com/install.sh
+  | sudo sh -s -- --token ssmt_…`. It downloads the release binary, refuses it unless its SHA-256 is
+  the one the API pins, installs `/usr/local/bin/scriptsh` and runs `scriptsh agent install --key-id …
+  --token-stdin` (the token on stdin, never on a command line).
+
+## Releases
+
+Pushing a tag `vX.Y.Z` on a commit of `main` runs `.github/workflows/release.yml`: a read-only
+job runs `make check` and builds static linux amd64 and arm64 binaries with the tag built in and
+`SHA256SUMS`; a second job, which runs no repository code, attests them and creates the GitHub
+Release. Check a download with `sha256sum -c SHA256SUMS --ignore-missing` and `gh attestation verify
+scriptsh-linux-amd64 --repo script-sh/cli`. The API's installer trusts only the checksums an
+operator pins (`CLI_VERSION`, `CLI_SHA256_LINUX_AMD64`, `CLI_SHA256_LINUX_ARM64`), copied after the
+attestation verifies.
 
 The design and its decisions: [`docs/CLI_SPEC.md`](docs/CLI_SPEC.md).

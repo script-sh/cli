@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -362,5 +363,37 @@ printf '%%s' 'status=ok&step=2&total=2&os=debian-12&drifted=1,2&packages=nginx=1
 	}
 	if sent.query.Get("packages") != "nginx=1.22+dfsg,curl=7.88" || sent.query.Get("drifted") != "1,2" || sent.query.Has("smuggled") {
 		t.Fatalf("%v", sent.query)
+	}
+}
+
+func TestInstallRefusesWithoutSystemdBeforeAnythingIsSpent(t *testing.T) {
+	found := func(string) (string, error) { return "/usr/bin/systemctl", nil }
+	missing := func(string) (string, error) { return "", errors.New("not found") }
+	present := t.TempDir()
+
+	if err := serviceManagerAt(present, found); err != nil {
+		t.Fatalf("systemd present: %v", err)
+	}
+	if serviceManagerAt(filepath.Join(present, "absent"), found) == nil {
+		t.Fatal("no /run/systemd/system must refuse")
+	}
+	if serviceManagerAt(present, missing) == nil {
+		t.Fatal("no systemctl must refuse")
+	}
+}
+
+func TestATokenForAConnectedServerIsRefusedNamingTheMachine(t *testing.T) {
+	enrolled := State{MachineID: "m-1", MachineName: "web-1", Credential: "ssmc_x"}
+
+	refused := AlreadyConnected(enrolled, true)
+
+	if refused == nil || !strings.Contains(refused.Error(), "machine m-1 (web-1)") || !strings.Contains(refused.Error(), "agent enroll --replace") {
+		t.Fatalf("got %v", refused)
+	}
+	if AlreadyConnected(enrolled, false) != nil {
+		t.Fatal("a reinstall without a token keeps the machine")
+	}
+	if AlreadyConnected(State{}, true) != nil {
+		t.Fatal("a fresh server enrols")
 	}
 }
