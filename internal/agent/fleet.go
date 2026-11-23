@@ -96,9 +96,13 @@ func Enrol(ctx context.Context, e Enrolment) (string, error) {
 		return "", fmt.Errorf("the state in %s belongs to %s", e.StateDir, state.Server)
 	}
 	collected := e.Facts(ctx)
+	labels := e.Labels
+	if labels == nil {
+		labels = []string{}
+	}
 	status, body, err := post(ctx, e.HTTP, server+"/api/v1/agent/enroll", e.Token, map[string]any{
 		"name":          e.Name,
-		"labels":        e.Labels,
+		"labels":        labels,
 		"agent_version": api.BuildVersion,
 		"facts":         collected,
 	})

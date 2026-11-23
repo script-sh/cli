@@ -30,6 +30,13 @@ func (f *fleetServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			io.WriteString(w, `{"error": {"code": "enrolment_refused", "message": "no"}}`)
 			return
 		}
+		var enrol map[string]any
+		json.NewDecoder(r.Body).Decode(&enrol)
+		if _, isList := enrol["labels"].([]any); !isList {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			io.WriteString(w, `{"error": {"code": "validation_error", "message": "labels: list_type"}}`)
+			return
+		}
 		w.WriteHeader(http.StatusCreated)
 		io.WriteString(w, `{"machine_id": "`+machineID+`", "credential": "ssmc_issued"}`)
 	case "/api/v1/agent/heartbeat":
