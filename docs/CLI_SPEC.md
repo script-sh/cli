@@ -185,7 +185,7 @@ machine token per server, Windows and non-systemd init systems (`agent run` itse
 
 `scriptsh run <id>` is now the main way to run a playbook: one command that fetches, verifies, runs
 and reports, with nothing in a header or an environment variable on the command line and no pipe.
-`curl -fsSL <site>/r/<short id> | sh` remains only for public playbooks (`script-sh/monolith`
+`curl -fsSL <site>/r/<short id> | bash` remains only for public playbooks (`script-sh/monolith`
 `FRONTEND_INTEGRATION.md`).
 
 | # | Decision | Reason |

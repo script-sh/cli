@@ -30,7 +30,7 @@ scriptsh rollback <playbook id> --to 3                   # restore v3 as the new
 - Exit codes of `run` and `pull`: `0` done (or clean in a check), `1` the script failed or another
   error, `3` drift found, `4` the signature did not verify, `5` the server does not serve the script
   to you, `6` the server is unreachable or busy, `7` not run (declined, or no terminal and no `-y`).
-- Without the CLI, a **public** playbook still runs as `curl -fsSL https://<site>/r/<short id> | sh`;
+- Without the CLI, a **public** playbook still runs as `curl -fsSL https://<site>/r/<short id> | bash`;
   `scriptsh run` is the way for everything else, and the only one that checks the signature.
 - Over SSH, `run` uses your `ssh`: `~/.ssh/config`, the agent and `known_hosts` apply, and an unknown host
   key fails rather than being trusted. Variables travel on stdin, never on the command line.
