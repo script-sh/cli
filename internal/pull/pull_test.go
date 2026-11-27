@@ -87,3 +87,70 @@ func TestAPlaybookIdIsCheckedAgainstWhatWasTypedNotWhatResolveAnswered(t *testin
 		})
 	}
 }
+
+type shortServer struct {
+	lyingServer
+	resolvesShort string
+	fetched       []string
+}
+
+func (s *shortServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if short, ok := strings.CutPrefix(r.URL.Path, "/api/v1/short-ids/"); ok {
+		if s.resolvesShort == "" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		fmt.Fprintf(w, `{"short_id": %q, "playbook_id": %q, "version_id": %q}`, short, otherBook, s.resolvesShort)
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, "/pull/") && !strings.HasSuffix(r.URL.Path, "/signature") {
+		s.fetched = append(s.fetched, strings.TrimPrefix(r.URL.Path, "/pull/"))
+	}
+	s.lyingServer.ServeHTTP(w, r)
+}
+
+func TestAShortIdIsResolvedAndBoundWhenSignedInAndFetchedAsTypedOtherwise(t *testing.T) {
+	const short = "Ab3dE6gH"
+	for _, c := range []struct {
+		name          string
+		signedIn      bool
+		resolvesShort string
+		fetched       string
+		bound         string
+		accepted      bool
+	}{
+		{"signed in, resolved to the version it serves", true, itsVersion, itsVersion, itsVersion, true},
+		{"signed in, resolved to a version served as another", true, otherScript, otherScript, "", false},
+		{"signed in, not visible to the account", true, "", short, "", true},
+		{"not signed in", false, itsVersion, short, "", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			signer := minisigntest.New()
+			server := &shortServer{resolvesShort: c.resolvesShort, lyingServer: lyingServer{signer: signer, scripts: map[string]minisigntest.Script{
+				itsVersion:  {Playbook: asked, Version: itsVersion, Number: 2},
+				short:       {Playbook: asked, Version: itsVersion, Number: 2},
+				otherScript: {Playbook: asked, Version: itsVersion, Number: 2},
+			}}}
+			address := httptest.NewServer(server)
+			t.Cleanup(address.Close)
+			dir := config.Dir{Path: t.TempDir()}
+			if c.signedIn {
+				if err := dir.SaveSession(&config.Session{
+					Server: address.URL, RefreshToken: "r", AccessToken: "a", AccessExpiresAt: time.Now().Add(time.Hour),
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			fetcher := Fetcher{Client: api.New(address.URL, dir), Dir: dir, Verify: true, Notice: io.Discard}
+
+			script, err := fetcher.Fetch(context.Background(), short)
+
+			if len(server.fetched) != 1 || server.fetched[0] != c.fetched {
+				t.Fatalf("fetched %v, want %s", server.fetched, c.fetched)
+			}
+			if c.accepted != (err == nil) || (err == nil && script.BoundTo != c.bound) {
+				t.Fatalf("accepted %v (want %v), bound to %q (want %q): %v", err == nil, c.accepted, script.BoundTo, c.bound, err)
+			}
+		})
+	}
+}

@@ -62,7 +62,7 @@ One static Go binary: nothing to install on the servers it runs against beyond `
 | **A1** | `scriptsh ls [--workspace ID] [-q text] [--tag t]` lists playbooks (`GET /playbooks`), `scriptsh workspaces` lists workspaces, `scriptsh whoami` the account | Finding the id to run |
 | **A2** | `scriptsh publish <file> [--to <playbook id>] [--workspace ID]`: without `--to` creates a playbook (`POST /playbooks`), with it mints a new version (`POST /playbooks/{id}/versions`). Prints the version id, the latest link and the run command | Publishing from CI is the reason to keep a playbook in a file |
 | **A3** | The file is YAML or JSON (by extension): `title`, `targets` (a list; `os_target` is the shorthand for one, both is an error; neither leaves the server's default, every supported Linux - `UNIVERSAL_SPEC.md`), optional `context`, `steps`. A step is either `{payload, context}` as the API takes it, or the payload alone (`{module: package, name: nginx}`); a package that differs on Alpine carries `names: {apk: …}`. Unknown top-level keys are an error | The short form is what a person writes; the long form is what an export gives. A typo in a key must not silently publish a different playbook |
-| **A4** | `scriptsh pull <id> [-o file]` writes the verified script to stdout or a file (`0700`) | For a person who wants to read it, or run it by other means |
+| **A4** | `scriptsh pull <id> [-o file] [-v\|-q]` writes the verified script to stdout or a file (`0700`); the id may be a short id (G32), the exit codes are G38's | For a person who wants to read it, or run it by other means |
 | **A5** | API errors print the server's `error.message` and code; validation errors list each field. `--json` on the listing commands prints the raw response | The server's messages are written for people |
 | **A6** | `scriptsh rollback <playbook id> --to <number \| version id>` restores that version as the newest one (`POST /playbooks/{id}/restore`, `ROLLBACK_SPEC.md`); a number is resolved through the version list | An undo a script or a person can run in one line, through the same approval as any edit |
 
@@ -181,6 +181,35 @@ Out of scope for the agent: pushing playbook versions from the server (following
 `304` is cheap; jobs are the long poll), rolling updates across a fleet, a per-host identity other than one
 machine token per server, Windows and non-systemd init systems (`agent run` itself works anywhere).
 
+## Running here, short ids (`.plans/BATCH_2026-11-27.md` step 2+3)
+
+`scriptsh run <id>` is now the main way to run a playbook: one command that fetches, verifies, runs
+and reports, with nothing in a header or an environment variable on the command line and no pipe.
+`curl -fsSL <site>/r/<short id> | sh` remains only for public playbooks (`script-sh/monolith`
+`FRONTEND_INTEGRATION.md`).
+
+| # | Decision | Reason |
+|---|---|---|
+| **G31** | `scriptsh run ID` **without `-H`/`-f` runs on this machine**: `bash -s` with, on stdin, `unset SCRIPTSH_TOKEN SCRIPTSH_REPORT`, then `export` lines for `SCRIPTSH_CHECK`, `SCRIPTSH_STATUS_FILE`, `SCRIPTSH_REPORT_FILE` and the `-e`/`--env-file` variables, then the verified script. The child's environment drops `SCRIPTSH_TOKEN`, `SCRIPTSH_REPORT`, `SCRIPTSH_CHECK` and both `*_FILE` names. With hosts, `run` is the SSH mode of R1-R8 | The switches on stdin survive `sudo`'s environment reset, and a variable set in the shell that ran `scriptsh` cannot turn an apply into a check or hand the credential to a step |
+| **G32** | `ID` may be a **short id** (`^[0-9A-Za-z]{8}$`, `script-sh/monolith` short ids). Signed in: `GET /api/v1/short-ids/{id}`; a version's short id continues as that version id, a playbook's as R1a with the playbook id, and G24 binds the signed script to that id. Not signed in, or a `404` from the resolve: `/pull/<short id>` and its signature directly, **unbound**: the signature must still verify with the pinned key, but which version the short id names is the server's answer; `-v` says so and prints the signed ids | `/pull` accepts short ids, so a machine credential or a pull token needs no API session; R1a still needs one for a playbook whose latest link is off |
+| **G33** | The credential, in order: `SCRIPTSH_TOKEN` (C7), the pull token from `login`, and, **as root with an enrolled agent** (`/var/lib/scriptsh/agent.json` holding a credential), the machine's credential with the agent's pinned key - and its server, when neither `--server`, `SCRIPTSH_SERVER`, a session nor `config.json` names one. `-v` names the kind, never the value | A person runs as themselves; an enrolled server runs as the machine the Machines tab already shows, verified with the key installed with it (G28) |
+| **G34** | **Reports** as G26: `SCRIPTSH_REPORT_FILE` and `SCRIPTSH_STATUS_FILE` are `0600` files in a `0700` temporary directory, removed after the run; the report's whitelisted keys are posted to `/pull/<verified version>/runs` with the credential as the `Authorization` header. `--no-report` sends nothing; an unverified script (`--no-verify`) is never reported, since it has no version to report against; a failed post is one warning line, not a failure | The script never sees the credential; the path comes from the verified signature, never from the file |
+| **G35** | `--sudo` runs **the script**, not `scriptsh`, as `sudo -- bash -s` when the effective uid is not 0 (no-op as root). `sudo` asks for its password on the terminal as usual; the script still arrives on stdin and the report files stay the caller's | Re-executing `scriptsh` under `sudo` would either lose the person's credential (root's own config) or let root write into the person's credentials file. Fetching and verifying as the person and elevating only the verified bytes keeps both |
+| **G36** | Without `-y/--yes`, `run` shows what will run - where (here, here as root, or the hosts), playbook, version and number, sha256, the verifying key, the mode, and each step's label read from the verified script - and asks `Run it? [y/N]` **when stdin is a terminal**. With stdin not a terminal it runs nothing and exits `7` with a one-line hint to pass `--yes`. This holds over SSH too | The script comes from the network, not from stdin, so nothing on a non-terminal stdin is a person agreeing; refusing is the only safe default. CI and cloud-init add `-y` once |
+| **G37** | Output: `-v` adds the server, the credential kind, the verification details (key, signed playbook, version, number, sha256, compiler, whether the id is bound) and each step's status; `-q` prints nothing but errors and, on a failure, the last 20 lines of the script's output; `--json` prints one object on stdout - `mode`, `playbook`, `version`, `number`, `sha256`, `verified`, `result` (`ok`, `failed`, `clean`, `drift`), `exit_code`, `step`, `total`, `seconds`, `drifted`, `unchecked`, `steps` (`[{index, status, seconds}]`, the first line per step from the status file) and `reported` - with the script's own output on stderr; over SSH it is the same head with `hosts` (`[{host, result, exit_code, step, total, drifted, unchecked, seconds, problem, log}]`). `--dry-run` prints the verified script and runs nothing; with `--no-verify` it prints what was fetched, after the "verification is OFF" line. `-q`/`-v` and `--dry-run`/`--json` are exclusive. `pull` takes `-v` and `-q` | A CI step branches on the exit code and reads the JSON; a person reads the steps |
+| **G38** | **Exit codes** of `run` and `pull`: `0` done, or clean in a check; `1` the script failed, or any other error; `3` drift in a check; `4` refused - the signature did not verify, the signed ids are not the asked one (G24), the key changed (V3), or the server does not sign; `5` the server does not serve the script to the caller (`4xx`: not found, private, revoked, rejected, awaiting approval, held, expired, used up); `6` unreachable, `429` or `5xx`; `7` not run (G36). Every error is one line, `scriptsh: <reason>`, with the server's `#` comment as the reason | `1` stays what R7 made it; the rest tell a script whether retrying (`6`), asking for access (`5`) or alarming (`4`) is the answer |
+| **G39** | `publish` prints `scriptsh run <short id>` for the version it published (its version id from an API without short ids) | The line a person copies is the short one |
+
+As built (running here): `internal/local` runs a verified script on this machine and reads its status
+and report files; `internal/report` is the report parsing and posting shared with the agent (G21,
+G26); `internal/cli/fetch.go` holds the credential order, the error classes and the exit codes.
+Mutation-checked: verification bypassed (the tampered script then runs through an unbound short id),
+`SCRIPTSH_CHECK` not set by `--check`, the token scrubbing (the `unset` line and the environment filter
+together - each alone is enough, deliberately), the script's stdout on the JSON stream, the first
+status line per step, the short-id resolve when signed in and its binding, the non-terminal refusal,
+the report's `Authorization` header. Not verified live here: `--sudo` and the machine credential (no
+root on the development machine), and a run against the dev stack's `/pull/<short id>`.
+
 ## Out of scope (phase 1)
 
 Browser or device-flow sign-in, generating steps from a description, editing a playbook's
@@ -198,6 +227,8 @@ internal/minisign/       signature verification (V2, G24, G25); minisigntest/ si
 internal/pull/           signature + script fetch, pinning (V1, V3, V4)
 internal/playbookfile/   the file format (A3)
 internal/runner/         hosts, ssh, progress parsing, results (R1–R8)
+internal/local/          a verified script run on this machine (G31, G34, G35)
+internal/report/         run reports and step status lines, shared with the agent (G21, G26, G34)
 internal/cli/            the commands
 ```
 
@@ -213,5 +244,11 @@ internal/cli/            the commands
   for ok, a failure at a step, drift, and unreachable; variables reach the script and never appear
   in the fake ssh's argv; `-j` bounds concurrency.
 - playbook file: the short and long step forms give the same request; an unknown key is refused.
+- run here: a script that fails verification never runs and is never printed, with `--yes`,
+  `--dry-run` or both, by a short id or a version id; a non-terminal stdin without `--yes` runs
+  nothing; `--check` sets `SCRIPTSH_CHECK=1` and nothing else does; `SCRIPTSH_TOKEN` and
+  `SCRIPTSH_REPORT` never reach the script while the report carries the credential; `--json` is the
+  only thing on stdout, with the first status line per step; a short id is resolved and bound when
+  signed in, fetched as typed otherwise.
 - live, against the dev stack: `login --code`, `publish` of a file, `run` against an `sshd`
   container, with the report visible in the playbook's Recent runs.

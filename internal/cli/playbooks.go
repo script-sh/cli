@@ -3,6 +3,7 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"text/tabwriter"
@@ -11,7 +12,6 @@ import (
 
 	"github.com/script-sh/cli/internal/api"
 	"github.com/script-sh/cli/internal/playbookfile"
-	"github.com/script-sh/cli/internal/pull"
 )
 
 func (a *app) printJSON(raw json.RawMessage) error {
@@ -167,7 +167,12 @@ whose name differs on Alpine carries names: {apk: build-base}.`,
 			fmt.Fprintf(a.out, "Published version %d of playbook %s\n", version.VersionNumber, playbookID)
 			fmt.Fprintf(a.out, "  version  %s\n", version.ID)
 			fmt.Fprintf(a.out, "  runs on  %s\n", strings.Join(version.Targets, ", "))
-			fmt.Fprintf(a.out, "  run      scriptsh run %s -H <host>\n", playbookID)
+			runID := version.ID
+			if version.ShortID != "" {
+				runID = version.ShortID
+			}
+			fmt.Fprintf(a.out, "  run      scriptsh run %s\n", runID)
+			fmt.Fprintf(a.out, "  on hosts scriptsh run %s -H <host>\n", runID)
 			fmt.Fprintf(a.out, "  pinned   %s/pull/%s\n", client.Server, version.ID)
 			if !version.Pullable {
 				fmt.Fprintln(a.out, "  not pullable yet: it waits for approval or the safety review")
@@ -185,27 +190,29 @@ whose name differs on Alpine carries names: {apk: build-base}.`,
 
 func pullCommand(a *app) *cobra.Command {
 	var output string
-	var noVerify bool
+	var noVerify, verbose, quiet bool
 	command := &cobra.Command{
 		Use:   "pull ID",
 		Short: "Fetch a playbook's script and verify its signature",
 		Long: `Fetch a playbook's script and verify its signature.
 
-ID is a version id (that exact version) or a playbook id (its latest version).
-The script is written to standard output, or to --output.`,
+ID is a short id, a version id (that exact version) or a playbook id (its
+latest version). The verified script is written to standard output, or to
+--output; a script that fails verification is never written.
+
+` + exitCodesHelp,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			client, err := a.client()
+			notice := a.errOut
+			if quiet {
+				notice = io.Discard
+			}
+			script, _, err := a.fetch(cmd.Context(), args[0], !noVerify, verbose, notice)
 			if err != nil {
 				return err
 			}
-			fetcher := pull.Fetcher{Client: client, Dir: a.dir, Bearer: pull.Bearer(client), Verify: !noVerify, Notice: a.errOut}
-			script, err := fetcher.Fetch(cmd.Context(), args[0])
-			if err != nil {
-				return err
-			}
-			if script.Verified {
-				fmt.Fprintf(a.errOut, "scriptsh: verified version %s, sha256 %s\n", script.Version, script.SHA256)
+			if script.Verified && !verbose {
+				fmt.Fprintf(notice, "scriptsh: verified version %d (%s), sha256 %s\n", script.Number, script.Version, script.SHA256)
 			}
 			if output == "" || output == "-" {
 				_, err = a.out.Write(script.Bytes)
@@ -216,5 +223,8 @@ The script is written to standard output, or to --output.`,
 	}
 	command.Flags().StringVarP(&output, "output", "o", "", "write the script to this file")
 	command.Flags().BoolVar(&noVerify, "no-verify", false, "do not verify the signature (not recommended)")
+	command.Flags().BoolVarP(&verbose, "verbose", "v", false, "show the server, the credential kind and the verification details")
+	command.Flags().BoolVarP(&quiet, "quiet", "q", false, "print nothing but the script and errors")
+	command.MarkFlagsMutuallyExclusive("quiet", "verbose")
 	return command
 }
