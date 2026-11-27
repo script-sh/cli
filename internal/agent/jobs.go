@@ -18,6 +18,7 @@ import (
 
 	"github.com/script-sh/cli/internal/api"
 	"github.com/script-sh/cli/internal/minisign"
+	runreport "github.com/script-sh/cli/internal/report"
 )
 
 const (
@@ -51,12 +52,6 @@ type claimedJob struct {
 	} `json:"job"`
 	Lease     string `json:"lease"`
 	Signature string `json:"job_signature"`
-}
-
-type stepLine struct {
-	Index   int    `json:"index"`
-	Status  string `json:"status"`
-	Seconds int    `json:"seconds"`
 }
 
 type unreachable struct {
@@ -314,7 +309,7 @@ type stepReader struct {
 	sent map[int]bool
 }
 
-func (r *stepReader) unsent() []stepLine {
+func (r *stepReader) unsent() []runreport.Step {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	file, err := os.Open(r.path)
@@ -322,20 +317,15 @@ func (r *stepReader) unsent() []stepLine {
 		return nil
 	}
 	defer file.Close()
-	var lines []stepLine
+	var lines []runreport.Step
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
-		fields := strings.Fields(scanner.Text())
-		if len(fields) != 4 || fields[0] != "step" {
+		step, ok := runreport.ParseStep(scanner.Text())
+		if !ok || r.sent[step.Index] {
 			continue
 		}
-		index, indexErr := strconv.Atoi(fields[1])
-		seconds, secondsErr := strconv.Atoi(fields[3])
-		if indexErr != nil || secondsErr != nil || r.sent[index] {
-			continue
-		}
-		r.sent[index] = true
-		lines = append(lines, stepLine{Index: index, Status: fields[2], Seconds: seconds})
+		r.sent[step.Index] = true
+		lines = append(lines, step)
 	}
 	return lines
 }
@@ -371,20 +361,20 @@ func (a *Agent) reportProgress(claimed *claimedJob, steps *stepReader) (func() e
 	return func() error { return lost }, stop
 }
 
-func (a *Agent) sendProgress(ctx context.Context, claimed *claimedJob, steps []stepLine) error {
+func (a *Agent) sendProgress(ctx context.Context, claimed *claimedJob, steps []runreport.Step) error {
 	if steps == nil {
-		steps = []stepLine{}
+		steps = []runreport.Step{}
 	}
 	return a.jobPost(ctx, claimed, "progress", map[string]any{"lease": claimed.Lease, "steps": steps})
 }
 
 func (a *Agent) finishJob(
-	ctx context.Context, claimed *claimedJob, code *int, failure string, steps []stepLine, logPath string,
+	ctx context.Context, claimed *claimedJob, code *int, failure string, steps []runreport.Step, logPath string,
 ) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finishTimeout)
 	defer cancel()
 	if steps == nil {
-		steps = []stepLine{}
+		steps = []runreport.Step{}
 	}
 	body := map[string]any{"lease": claimed.Lease, "steps": steps}
 	if code != nil {

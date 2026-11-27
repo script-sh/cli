@@ -54,6 +54,7 @@ type PlaybookPage struct {
 
 type Version struct {
 	ID                string   `json:"id"`
+	ShortID           string   `json:"short_id"`
 	PlaybookID        string   `json:"playbook_id"`
 	VersionNumber     int      `json:"version_number"`
 	Targets           []string `json:"targets"`
@@ -205,4 +206,15 @@ func (c *Client) Restore(ctx context.Context, playbookID, versionID string) (Ver
 	var restored Version
 	body := map[string]string{"version_id": versionID}
 	return restored, c.Call(ctx, http.MethodPost, "/api/v1/playbooks/"+url.PathEscape(playbookID)+"/restore", nil, body, &restored)
+}
+
+type ShortID struct {
+	ShortID    string  `json:"short_id"`
+	PlaybookID string  `json:"playbook_id"`
+	VersionID  *string `json:"version_id"`
+}
+
+func (c *Client) ResolveShortID(ctx context.Context, short string) (ShortID, error) {
+	var resolved ShortID
+	return resolved, c.Call(ctx, http.MethodGet, "/api/v1/short-ids/"+url.PathEscape(short), nil, nil, &resolved)
 }

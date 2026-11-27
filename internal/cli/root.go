@@ -21,13 +21,30 @@ func (e ExitCode) Error() string {
 	return fmt.Sprintf("exit %d", int(e))
 }
 
+type failure struct {
+	code int
+	err  error
+}
+
+func (f *failure) Error() string {
+	return f.err.Error()
+}
+
+func (f *failure) Unwrap() error {
+	return f.err
+}
+
 type app struct {
-	server   string
-	insecure bool
-	dir      config.Dir
-	in       *bufio.Reader
-	out      io.Writer
-	errOut   io.Writer
+	server      string
+	insecure    bool
+	dir         config.Dir
+	in          *bufio.Reader
+	out         io.Writer
+	errOut      io.Writer
+	interactive func() bool
+	euid        func() int
+	agentState  string
+	bash        string
 }
 
 func (a *app) client() (*api.Client, error) {
@@ -72,7 +89,21 @@ func Execute(args []string) int {
 		fmt.Fprintln(os.Stderr, "scriptsh:", err)
 		return 1
 	}
-	state := &app{dir: dir, in: bufio.NewReader(os.Stdin), out: os.Stdout, errOut: os.Stderr}
+	state := &app{
+		dir:         dir,
+		in:          bufio.NewReader(os.Stdin),
+		out:         os.Stdout,
+		errOut:      os.Stderr,
+		interactive: func() bool { return term.IsTerminal(int(os.Stdin.Fd())) },
+		euid:        os.Geteuid,
+		agentState:  "/var/lib/scriptsh",
+		bash:        "bash",
+	}
+	return state.execute(args)
+}
+
+func (a *app) execute(args []string) int {
+	state := a
 	root := &cobra.Command{
 		Use:           "scriptsh",
 		Short:         "Publish script.sh playbooks and run them on your servers",
@@ -96,15 +127,21 @@ func Execute(args []string) int {
 		rollbackCommand(state),
 	)
 	root.SetArgs(args)
-	err = root.Execute()
+	root.SetOut(a.out)
+	root.SetErr(a.errOut)
+	err := root.Execute()
 	var code ExitCode
+	var failed *failure
 	switch {
 	case err == nil:
 		return 0
 	case errors.As(err, &code):
 		return int(code)
+	case errors.As(err, &failed):
+		fmt.Fprintln(a.errOut, "scriptsh:", failed.err)
+		return failed.code
 	default:
-		fmt.Fprintln(os.Stderr, "scriptsh:", err)
+		fmt.Fprintln(a.errOut, "scriptsh:", err)
 		return 1
 	}
 }
