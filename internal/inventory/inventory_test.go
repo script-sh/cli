@@ -356,3 +356,28 @@ func TestLastUsedReportsTheNewestAccessAndRunningBinaries(t *testing.T) {
 		t.Fatalf("item: %+v", item)
 	}
 }
+
+func TestEmptyListsSerialiseAsArraysNotNull(t *testing.T) {
+	_, residual, _ := ParseDpkgQuery("")
+	section := PackageSection{
+		Upgradable:      ParseAptUpgradable(""),
+		Autoremovable:   ParseAptAutoremove(""),
+		ResidualConfigs: residual,
+		Manual:          ParseLines(""),
+	}
+
+	encoded, err := json.Marshal(section)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &fields); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"upgradable", "autoremovable", "residual_configs", "manual"} {
+		if string(fields[name]) != "[]" {
+			t.Fatalf("%s: %s", name, fields[name])
+		}
+	}
+}

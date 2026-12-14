@@ -41,7 +41,7 @@ const maxPackages = 20000
 var packageName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9+._-]*$`)
 
 func ParseAptUpgradable(output string) []Upgradable {
-	var found []Upgradable
+	found := []Upgradable{}
 	for _, line := range strings.Split(output, "\n") {
 		name, rest, ok := strings.Cut(line, "/")
 		if !ok || !packageName.MatchString(name) {
@@ -67,7 +67,7 @@ func ParseAptUpgradable(output string) []Upgradable {
 }
 
 func ParseAptAutoremove(output string) []string {
-	var names []string
+	names := []string{}
 	for _, line := range strings.Split(output, "\n") {
 		fields := strings.Fields(line)
 		if len(fields) >= 2 && fields[0] == "Remv" && packageName.MatchString(fields[1]) {
@@ -79,7 +79,7 @@ func ParseAptAutoremove(output string) []string {
 }
 
 func ParseLines(output string) []string {
-	var names []string
+	names := []string{}
 	for _, line := range strings.Split(output, "\n") {
 		if name := strings.TrimSpace(line); packageName.MatchString(name) {
 			names = append(names, name)
@@ -91,7 +91,7 @@ func ParseLines(output string) []string {
 
 func ParseDpkgQuery(output string) (map[string]PackageDetail, []string, bool) {
 	packages := map[string]PackageDetail{}
-	var residual []string
+	residual := []string{}
 	truncated := false
 	for _, line := range strings.Split(output, "\n") {
 		fields := strings.Split(line, "\t")

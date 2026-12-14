@@ -30,7 +30,7 @@ func ParseApkList(output string) map[string]PackageDetail {
 }
 
 func ParseApkOutdated(output string) []Upgradable {
-	var found []Upgradable
+	found := []Upgradable{}
 	for _, line := range strings.Split(output, "\n") {
 		match := apkOutdated.FindStringSubmatch(strings.TrimSpace(line))
 		if match == nil || !packageName.MatchString(match[1]) {
@@ -42,7 +42,7 @@ func ParseApkOutdated(output string) []Upgradable {
 }
 
 func ParseApkWorld(world string) []string {
-	var names []string
+	names := []string{}
 	for _, line := range strings.Split(world, "\n") {
 		name := strings.TrimSpace(line)
 		if cut := strings.IndexAny(name, "<>=~"); cut > 0 {
