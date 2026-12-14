@@ -34,6 +34,7 @@ type agentFlags struct {
 	retryAfter time.Duration
 	checkEvery time.Duration
 	fixDrift   bool
+	scanRoots  []string
 }
 
 func (f *agentFlags) bind(command *cobra.Command) {
@@ -45,6 +46,7 @@ func (f *agentFlags) bind(command *cobra.Command) {
 	flags.DurationVar(&f.heartbeat, "heartbeat", agent.DefaultHeartbeat, "how often to check in with the platform (metrics ride on it)")
 	flags.DurationVar(&f.retryAfter, "retry-after", time.Hour, "when to run a failed version again")
 	flags.DurationVar(&f.checkEvery, "check-every", 0, "check for drift this often (default off)")
+	flags.StringArrayVar(&f.scanRoots, "scan-root", nil, "a directory (or glob) searched for virtualenvs and node projects (repeatable; default /opt /srv /var/www /home/* /root)")
 	flags.BoolVar(&f.fixDrift, "fix-drift", false, "apply the version again when a check finds drift")
 }
 
@@ -124,6 +126,7 @@ func agentRunCommand(a *app) *cobra.Command {
 				Playbooks:  flags.playbooks,
 				Interval:   flags.interval,
 				Heartbeat:  flags.heartbeat,
+				ScanRoots:  flags.scanRoots,
 				RetryAfter: flags.retryAfter,
 				CheckEvery: flags.checkEvery,
 				FixDrift:   flags.fixDrift,
@@ -234,6 +237,7 @@ printed key id with the web app's.`,
 				EnvFile:    flags.envFile,
 				Interval:   flags.interval,
 				Heartbeat:  flags.heartbeat,
+				ScanRoots:  flags.scanRoots,
 				RetryAfter: flags.retryAfter,
 				CheckEvery: flags.checkEvery,
 				FixDrift:   flags.fixDrift,

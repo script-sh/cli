@@ -169,6 +169,9 @@ func retryAfter(header string) time.Duration {
 func (a *Agent) runJob(ctx context.Context, claimed *claimedJob) error {
 	job := claimed.Job
 	label := "job " + job.ID
+	if job.Kind == "apply" {
+		defer a.requestScan()
+	}
 	a.logf(label, "%s version %s", job.Kind, job.VersionID)
 	if job.Kind != "apply" && job.Kind != "check" {
 		a.logf(label, "not run: this agent does not know the job kind %q", job.Kind)

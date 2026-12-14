@@ -21,6 +21,7 @@ import (
 	"github.com/script-sh/cli/internal/api"
 	"github.com/script-sh/cli/internal/config"
 	"github.com/script-sh/cli/internal/facts"
+	"github.com/script-sh/cli/internal/inventory"
 	"github.com/script-sh/cli/internal/metrics"
 	"github.com/script-sh/cli/internal/minisign"
 )
@@ -52,6 +53,9 @@ type Config struct {
 	Facts      func(context.Context, int) facts.Facts
 	Metrics    *metrics.Sampler
 	Boot       func() (string, time.Time)
+	Inventory  func(context.Context) inventory.Document
+	ScanRoots  []string
+	ScanDelay  time.Duration
 }
 
 type Agent struct {
@@ -64,8 +68,10 @@ type Agent struct {
 	logging sync.Mutex
 	bearer  string
 
-	factsSchema   atomic.Int32
-	metricsSentAt time.Time
+	factsSchema     atomic.Int32
+	scanNow         chan struct{}
+	scanUnsupported atomic.Bool
+	metricsSentAt   time.Time
 }
 
 var playbookID = regexp.MustCompile(`^[0-9a-fA-F-]{36}$`)
@@ -99,10 +105,16 @@ func Open(ctx context.Context, config Config) (*Agent, func(), error) {
 	if config.Metrics == nil {
 		config.Metrics = metrics.NewSampler(metrics.System())
 	}
+	if config.Inventory == nil {
+		config.Inventory = inventory.System(config.ScanRoots).Scan
+	}
+	if config.ScanDelay <= 0 {
+		config.ScanDelay = defaultScanIn
+	}
 	if config.Boot == nil {
 		config.Boot = metrics.System().Boot
 	}
-	agent := &Agent{config: config, store: store{dir: config.StateDir}}
+	agent := &Agent{config: config, store: store{dir: config.StateDir}, scanNow: make(chan struct{}, 1)}
 	release, err := agent.store.lock()
 	if err != nil {
 		return nil, nil, err
@@ -291,6 +303,11 @@ func (a *Agent) Loop(ctx context.Context) {
 		go func() {
 			defer wait.Done()
 			a.config.Metrics.Run(ctx, sampleEvery)
+		}()
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			a.scanLoop(ctx)
 		}()
 	}
 	for _, id := range a.config.Playbooks {
