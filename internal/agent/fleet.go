@@ -135,10 +135,11 @@ const (
 	protocolVersion  = 2
 )
 
-var capabilities = []string{"metrics"}
+var capabilities = []string{"metrics", "inventory"}
 
 type heartbeatAnswer struct {
-	FactsSchema int `json:"facts_schema"`
+	FactsSchema int  `json:"facts_schema"`
+	Scan        bool `json:"scan"`
 }
 
 func (a *Agent) Heartbeat(ctx context.Context) error {
@@ -199,6 +200,10 @@ func (a *Agent) Heartbeat(ctx context.Context) error {
 		var advertised heartbeatAnswer
 		if json.Unmarshal(answer, &advertised) == nil && advertised.FactsSchema > 0 {
 			a.factsSchema.Store(int32(advertised.FactsSchema))
+		}
+		if advertised.Scan {
+			a.scanUnsupported.Store(false)
+			a.requestScan()
 		}
 	}
 	if !sending {

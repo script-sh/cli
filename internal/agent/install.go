@@ -31,6 +31,7 @@ type Install struct {
 	RetryAfter time.Duration
 	CheckEvery time.Duration
 	FixDrift   bool
+	ScanRoots  []string
 }
 
 type Paths struct {
@@ -89,6 +90,9 @@ func (i Install) unit(paths Paths, withEnv bool) string {
 	}
 	if i.FixDrift {
 		args = append(args, "--fix-drift")
+	}
+	for _, root := range i.ScanRoots {
+		args = append(args, "--scan-root", root)
 	}
 	if withEnv {
 		args = append(args, "--env-file", "/etc/scriptsh/agent.env")
