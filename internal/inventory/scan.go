@@ -57,12 +57,16 @@ func (s Source) Scan(ctx context.Context) Document {
 	}
 
 	var packages map[string]PackageDetail
+	var packageSection PackageSection
+	onApk := false
 	section("packages", false, func(c context.Context) (any, error) {
 		found, err := s.apt(c)
 		if err != nil {
 			found, err = s.apk(c)
+			onApk = err == nil
 		}
 		packages = found.Packages
+		packageSection = found
 		if err != nil {
 			return nil, err
 		}
@@ -70,6 +74,16 @@ func (s Source) Scan(ctx context.Context) Document {
 	})
 	section("kernels", false, func(c context.Context) (any, error) {
 		found, err := s.kernels(c, packages)
+		if err != nil {
+			return nil, err
+		}
+		return found, nil
+	})
+	section("last_used", false, func(c context.Context) (any, error) {
+		if packages == nil {
+			return nil, os.ErrNotExist
+		}
+		found, err := s.lastUsed(c, packageSection, onApk)
 		if err != nil {
 			return nil, err
 		}

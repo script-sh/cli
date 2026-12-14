@@ -279,3 +279,80 @@ func TestRebootRequiredReadsTheMarkerAndItsPackages(t *testing.T) {
 		t.Fatal("no marker means no reboot")
 	}
 }
+
+func TestAPackageSomethingElseDependsOnIsNeverACandidateForRemoval(t *testing.T) {
+	query := "curl\tlibcurl4 (>= 7), libc6 | musl\t\tinstalled\n" +
+		"git\tcurl, libc6\t\tinstalled\n" +
+		"ghost\tcurl\t\tconfig-files\n"
+
+	dependents := ParseDpkgDepends(query)
+
+	if got := strings.Join(dependents["curl"], ","); got != "git" {
+		t.Fatalf("dependents of curl: %q, a config-files leftover must not count", got)
+	}
+	if len(dependents["musl"]) != 1 || dependents["musl"][0] != "curl" {
+		t.Fatalf("an alternative in a dependency was dropped: %v", dependents["musl"])
+	}
+}
+
+func TestApkDependenciesResolveThroughProvidesAndSkipConflicts(t *testing.T) {
+	database := "P:busybox\nD:so:libc.musl-x86_64.so.1\nF:bin\nR:busybox\n\n" +
+		"P:musl\np:so:libc.musl-x86_64.so.1=1\nF:lib\nR:libc.musl\n\n" +
+		"P:tool\nD:musl !conflicting busybox>=1\n\n"
+
+	parsed := ParseApkDatabase(database)
+
+	if got := strings.Join(parsed.Dependents["musl"], ","); got != "busybox,tool" {
+		t.Fatalf("musl dependents: %q", got)
+	}
+	if len(parsed.Dependents["conflicting"]) != 0 {
+		t.Fatalf("a conflict was read as a dependency: %v", parsed.Dependents["conflicting"])
+	}
+	if parsed.Files["busybox"][0] != "/bin/busybox" {
+		t.Fatalf("files: %v", parsed.Files["busybox"])
+	}
+}
+
+func TestNoatimeOnTheRootMountMeansNoLastUsedAndAMoreSpecificMountWins(t *testing.T) {
+	if ATimeTracked("/dev/sda1 / ext4 rw,noatime 0 0\n") {
+		t.Fatal("noatime on / must disable last-used")
+	}
+	mounts := "/dev/sda1 / ext4 rw,noatime 0 0\n/dev/sdb1 /usr ext4 rw,relatime 0 0\n"
+	if !ATimeTracked(mounts) {
+		t.Fatal("/usr is mounted with relatime and holds /usr/bin")
+	}
+	if !ATimeTracked("/dev/sda1 / ext4 rw,relatime 0 0\n") {
+		t.Fatal("relatime tracks access times")
+	}
+}
+
+func TestLastUsedReportsTheNewestAccessAndRunningBinaries(t *testing.T) {
+	root := t.TempDir()
+	write(t, filepath.Join(root, "var/lib/dpkg/info/telnet.list"), "/usr/bin/telnet\n/usr/share/doc/telnet\n")
+	write(t, filepath.Join(root, "usr/bin/telnet"), "x")
+	write(t, filepath.Join(root, "proc/mounts"), "/dev/sda1 / ext4 rw,relatime 0 0\n")
+	stamp := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	if err := os.Chtimes(filepath.Join(root, "usr/bin/telnet"), stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	source := Source{
+		Root: root,
+		Run: func(context.Context, string, ...string) ([]byte, error) {
+			return []byte("telnet\t\t\tinstalled\n"), nil
+		},
+	}
+	packages := PackageSection{
+		Manual:   []string{"telnet"},
+		Packages: map[string]PackageDetail{"telnet": {}},
+	}
+
+	found, err := source.lastUsed(context.Background(), packages, false)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := found.Items["telnet"]
+	if item.Files != 1 || item.ATime == nil || !item.ATime.Equal(stamp) {
+		t.Fatalf("item: %+v", item)
+	}
+}
