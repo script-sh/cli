@@ -15,11 +15,13 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/script-sh/cli/internal/api"
 	"github.com/script-sh/cli/internal/config"
 	"github.com/script-sh/cli/internal/facts"
+	"github.com/script-sh/cli/internal/metrics"
 	"github.com/script-sh/cli/internal/minisign"
 )
 
@@ -36,6 +38,7 @@ type Config struct {
 	Token      string
 	Playbooks  []string
 	Interval   time.Duration
+	Heartbeat  time.Duration
 	RetryAfter time.Duration
 	CheckEvery time.Duration
 	FixDrift   bool
@@ -46,7 +49,9 @@ type Config struct {
 	Log        io.Writer
 	HTTP       *http.Client
 	Now        func() time.Time
-	Facts      func(context.Context) facts.Facts
+	Facts      func(context.Context, int) facts.Facts
+	Metrics    *metrics.Sampler
+	Boot       func() (string, time.Time)
 }
 
 type Agent struct {
@@ -58,6 +63,9 @@ type Agent struct {
 	saving  sync.Mutex
 	logging sync.Mutex
 	bearer  string
+
+	factsSchema   atomic.Int32
+	metricsSentAt time.Time
 }
 
 var playbookID = regexp.MustCompile(`^[0-9a-fA-F-]{36}$`)
@@ -81,8 +89,18 @@ func Open(ctx context.Context, config Config) (*Agent, func(), error) {
 	if config.Now == nil {
 		config.Now = time.Now
 	}
+	if config.Heartbeat <= 0 {
+		config.Heartbeat = DefaultHeartbeat
+	}
 	if config.Facts == nil {
-		config.Facts = func(ctx context.Context) facts.Facts { return facts.Collect(ctx, facts.System()) }
+		collector := facts.NewCollector(facts.System())
+		config.Facts = collector.Collect
+	}
+	if config.Metrics == nil {
+		config.Metrics = metrics.NewSampler(metrics.System())
+	}
+	if config.Boot == nil {
+		config.Boot = metrics.System().Boot
 	}
 	agent := &Agent{config: config, store: store{dir: config.StateDir}}
 	release, err := agent.store.lock()
@@ -265,9 +283,14 @@ func (a *Agent) Loop(ctx context.Context) {
 				select {
 				case <-ctx.Done():
 					return
-				case <-time.After(a.config.Interval):
+				case <-time.After(jittered(a.config.Heartbeat)):
 				}
 			}
+		}()
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			a.config.Metrics.Run(ctx, sampleEvery)
 		}()
 	}
 	for _, id := range a.config.Playbooks {
@@ -288,6 +311,10 @@ func (a *Agent) Loop(ctx context.Context) {
 		}()
 	}
 	wait.Wait()
+}
+
+func jittered(base time.Duration) time.Duration {
+	return base + time.Duration((rand.Float64()*0.2-0.1)*float64(base))
 }
 
 func (a *Agent) tick(ctx context.Context, id string) error {

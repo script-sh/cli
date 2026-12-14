@@ -1,7 +1,12 @@
 package facts
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -50,7 +55,7 @@ func TestSystemdTemplatesAreLeftOutAndActiveIsRead(t *testing.T) {
 
 	got := ParseSystemd(files, active)
 
-	want := []Service{{"nginx", true, true}, {"ssh", false, false}}
+	want := []Service{{Name: "nginx", Active: true, Enabled: true}, {Name: "ssh"}}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("%+v", got)
 	}
@@ -65,5 +70,107 @@ func TestTheHashIgnoresWhatChangesEveryMinute(t *testing.T) {
 
 	if a.Hash() != b.Hash() || a.Hash() == c.Hash() {
 		t.Fatal("the hash must change with what the machine is, not with the clock")
+	}
+}
+
+func TestListeningSocketsAreDecodedPublicOnlyOffLoopbackAndOwnedByName(t *testing.T) {
+	tcp := "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n" +
+		"   0: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1\n" +
+		"   1: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000   33        0 2\n" +
+		"   2: 0100007F:1F90 0100007F:C000 01 00000000:00000000 00:00000000 00000000   33        0 3\n"
+	owners := map[int]string{0: "root", 33: "www-data"}
+
+	got := ParseNetSockets("tcp", tcp, owners)
+
+	if len(got) != 2 || got[0].Port != 22 || !got[0].Public || got[0].Address != "0.0.0.0" || got[0].User != "root" {
+		t.Fatalf("ssh on every interface: %+v", got)
+	}
+	if got[1].Port != 8080 || got[1].Public || got[1].Address != "127.0.0.1" || got[1].User != "www-data" {
+		t.Fatalf("loopback is not public, an established peer is not listening: %+v", got)
+	}
+	v6 := ParseNetSockets("tcp6", "h\n 0: 00000000000000000000000001000000:0050 00000000000000000000000000000000:0000 0A 0:0 0:0 0 0 0 1\n", nil)
+	if len(v6) != 1 || v6[0].Address != "::1" || v6[0].Public {
+		t.Fatalf("an ipv6 loopback: %+v", v6)
+	}
+}
+
+func TestSudoComesFromAGroupOrUidZeroAndPrimaryGroupCounts(t *testing.T) {
+	passwd := "root:x:0:0:r:/root:/bin/bash\nalice:x:1000:1000::/home/alice:/bin/bash\nbob:x:1001:1001::/home/bob:/bin/sh\nops:x:1002:27::/home/ops:/bin/sh\n"
+	group := "root:x:0:\nsudo:x:27:alice\nalice:x:1000:\nbob:x:1001:\n"
+
+	users := ParsePasswd(passwd, group)
+	sudo := map[string]bool{}
+	for _, user := range users {
+		sudo[user.Name] = user.Sudo
+	}
+
+	if !sudo["root"] || !sudo["alice"] || sudo["bob"] || !sudo["ops"] {
+		t.Fatalf("sudo by uid 0, supplementary group or primary group: %v", sudo)
+	}
+}
+
+func TestAServiceWithoutFailureStaysUnmarkedUntilSchemaTwoAsksForIt(t *testing.T) {
+	marked := MarkFailed([]Service{{Name: "nginx"}, {Name: "cron"}}, []byte("● nginx.service loaded failed failed A web server\n"))
+
+	if marked[0].Failed == nil || !*marked[0].Failed || marked[1].Failed == nil || *marked[1].Failed {
+		t.Fatalf("failed flags: %+v", marked)
+	}
+	plain, _ := json.Marshal(Service{Name: "cron"})
+	if strings.Contains(string(plain), "failed") {
+		t.Fatalf("a schema 1 service must serialise as before: %s", plain)
+	}
+}
+
+func TestPackagesAreCollectedAgainOnlyWhenThePackageDatabaseChanged(t *testing.T) {
+	root := t.TempDir()
+	database := filepath.Join(root, "var/lib/dpkg/status")
+	if err := os.MkdirAll(filepath.Dir(database), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(database, []byte("one"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	queries := 0
+	collector := NewCollector(Source{
+		Root: root,
+		Now:  time.Now,
+		Run: func(_ context.Context, name string, _ ...string) ([]byte, error) {
+			if name != "dpkg-query" {
+				return nil, errors.New("absent")
+			}
+			queries++
+			return []byte("nginx\t1.0\tinstalled\n"), nil
+		},
+	})
+
+	collector.Collect(context.Background(), 1)
+	collector.Collect(context.Background(), 1)
+	later := time.Now().Add(time.Hour)
+	if err := os.Chtimes(database, later, later); err != nil {
+		t.Fatal(err)
+	}
+	collector.Collect(context.Background(), 1)
+
+	if queries != 2 {
+		t.Fatalf("dpkg-query ran %d times: once at the start and once after the database moved", queries)
+	}
+}
+
+func TestAMachineWithoutAPackageDatabaseIsNeverServedAStalePackageList(t *testing.T) {
+	queries := 0
+	collector := NewCollector(Source{
+		Root: t.TempDir(),
+		Now:  time.Now,
+		Run: func(context.Context, string, ...string) ([]byte, error) {
+			queries++
+			return nil, errors.New("absent")
+		},
+	})
+
+	collector.Collect(context.Background(), 1)
+	collector.Collect(context.Background(), 1)
+
+	if queries < 4 {
+		t.Fatalf("with no database to stamp the collector must keep asking, asked %d times", queries)
 	}
 }

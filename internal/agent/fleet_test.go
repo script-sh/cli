@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -20,6 +22,7 @@ type fleetServer struct {
 	revoked    bool
 	beats      []map[string]any
 	pullBearer []string
+	advertise  int
 }
 
 func (f *fleetServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -49,7 +52,11 @@ func (f *fleetServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		json.NewDecoder(r.Body).Decode(&body)
 		f.beats = append(f.beats, body)
-		w.WriteHeader(http.StatusNoContent)
+		if f.advertise == 0 {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		io.WriteString(w, `{"facts_schema": `+strconv.Itoa(f.advertise)+`, "scan": false, "live_until": null, "live_interval_seconds": null}`)
 	default:
 		if strings.HasPrefix(r.URL.Path, "/pull/") {
 			f.mu.Lock()
@@ -71,7 +78,7 @@ func TestAnEnrolledAgentUsesItsOwnCredentialAndSendsFactsOnlyWhenTheyChange(t *t
 	collect := func(context.Context) facts.Facts {
 		return facts.Facts{Schema: 1, Hostname: hostname, CollectedAt: h.clock}
 	}
-	h.config.Facts = collect
+	h.config.Facts = func(ctx context.Context, _ int) facts.Facts { return collect(ctx) }
 	h.platform.publish(first, first, h.appending("v1"))
 
 	if _, err := Enrol(context.Background(), Enrolment{
@@ -130,7 +137,7 @@ func TestARevokedMachineIsToldToEnrolAgain(t *testing.T) {
 	t.Cleanup(server.Close)
 	h.config.Server = server.URL
 	collect := func(context.Context) facts.Facts { return facts.Facts{Schema: 1} }
-	h.config.Facts = collect
+	h.config.Facts = func(ctx context.Context, _ int) facts.Facts { return collect(ctx) }
 	Enrol(context.Background(), Enrolment{Server: server.URL, Token: token, Name: "w", StateDir: h.config.StateDir, Facts: collect})
 
 	agent, release, err := Open(context.Background(), h.config)
@@ -141,5 +148,53 @@ func TestARevokedMachineIsToldToEnrolAgain(t *testing.T) {
 
 	if err := agent.Heartbeat(context.Background()); err != ErrNotEnrolled {
 		t.Fatalf("%v", err)
+	}
+}
+
+func TestFactsSchema2IsSentOnlyAfterTheServerAdvertisesItAndDropsBackWhenItStops(t *testing.T) {
+	h := newHarness(t, first)
+	fleet := &fleetServer{inner: h.platform}
+	server := httptest.NewServer(fleet)
+	t.Cleanup(server.Close)
+	h.config.Server = server.URL
+	var asked []int
+	h.config.Facts = func(_ context.Context, schema int) facts.Facts {
+		asked = append(asked, schema)
+		return facts.Facts{Schema: schema, Hostname: "web-1", CollectedAt: h.clock}
+	}
+	collect := func(context.Context) facts.Facts { return facts.Facts{Schema: 1, Hostname: "web-1"} }
+	if _, err := Enrol(context.Background(), Enrolment{Server: server.URL, Token: token, Name: "web-1", StateDir: h.config.StateDir, Facts: collect}); err != nil {
+		t.Fatal(err)
+	}
+	agent, release, err := Open(context.Background(), h.config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	beat := func(advertise int) {
+		fleet.advertise = advertise
+		if err := agent.Heartbeat(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	beat(0)
+	beat(2)
+	beat(2)
+	beat(1)
+	beat(0)
+	beat(2)
+	beat(0)
+	beat(0)
+
+	if want := []int{1, 1, 2, 2, 1, 1, 2, 1}; !slices.Equal(asked, want) {
+		t.Fatalf("schemas asked for %v, want %v: 2 only once advertised, and 1 again as soon as a server answers 204, as an older release would after a rollback", asked, want)
+	}
+	first := fleet.beats[0]
+	if first["protocol"] != float64(2) || first["heartbeat_seconds"] != float64(30) {
+		t.Fatalf("a v2 agent says so on every beat: %v", first)
+	}
+	if _, sent := fleet.beats[2]["facts"]; !sent {
+		t.Fatal("moving to schema 2 changes the facts hash, so they must be sent again")
 	}
 }
