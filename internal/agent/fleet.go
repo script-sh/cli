@@ -13,6 +13,7 @@ import (
 
 	"github.com/script-sh/cli/internal/api"
 	"github.com/script-sh/cli/internal/facts"
+	"github.com/script-sh/cli/internal/metrics"
 )
 
 const factsEvery = 6 * time.Hour
@@ -128,6 +129,18 @@ func Enrol(ctx context.Context, e Enrolment) (string, error) {
 	return enrolled.MachineID, s.save(state)
 }
 
+const (
+	DefaultHeartbeat = 30 * time.Second
+	sampleEvery      = 5 * time.Second
+	protocolVersion  = 2
+)
+
+var capabilities = []string{"metrics"}
+
+type heartbeatAnswer struct {
+	FactsSchema int `json:"facts_schema"`
+}
+
 func (a *Agent) Heartbeat(ctx context.Context) error {
 	a.saving.Lock()
 	credential, sentHash, sentAt := a.state.Credential, a.state.FactsHash, a.state.FactsSentAt
@@ -136,9 +149,29 @@ func (a *Agent) Heartbeat(ctx context.Context) error {
 		return nil
 	}
 	now := a.config.Now()
-	collected := a.config.Facts(ctx)
+	schema := int(a.factsSchema.Load())
+	if schema == 0 {
+		schema = 1
+	}
+	collected := a.config.Facts(ctx, schema)
 	hash := collected.Hash()
-	body := map[string]any{"agent_version": api.BuildVersion}
+	bootID, bootTime := a.config.Boot()
+	body := map[string]any{
+		"agent_version":     api.BuildVersion,
+		"protocol":          protocolVersion,
+		"heartbeat_seconds": int(a.config.Heartbeat.Seconds()),
+		"capabilities":      capabilities,
+	}
+	if bootID != "" {
+		body["boot_id"] = bootID
+	}
+	if !bootTime.IsZero() {
+		body["boot_time"] = bootTime
+	}
+	aggregate, measuredUntil := a.config.Metrics.Aggregate(a.metricsSentAt, metrics.System().Disks())
+	if aggregate != nil {
+		body["metrics"] = aggregate
+	}
 	sending := hash != sentHash || now.Sub(sentAt) >= factsEvery
 	if sending {
 		body["facts"] = collected
@@ -151,8 +184,22 @@ func (a *Agent) Heartbeat(ctx context.Context) error {
 		return ErrNotEnrolled
 	case status == http.StatusTooManyRequests:
 		return nil
-	case status != http.StatusNoContent:
+	case status == http.StatusNoContent || status == http.StatusUnprocessableEntity:
+		a.factsSchema.Store(1)
+		if status != http.StatusNoContent {
+			return problem(status, answer)
+		}
+	case status != http.StatusOK:
 		return problem(status, answer)
+	}
+	if aggregate != nil {
+		a.metricsSentAt = measuredUntil
+	}
+	if status == http.StatusOK {
+		var advertised heartbeatAnswer
+		if json.Unmarshal(answer, &advertised) == nil && advertised.FactsSchema > 0 {
+			a.factsSchema.Store(int32(advertised.FactsSchema))
+		}
 	}
 	if !sending {
 		return nil

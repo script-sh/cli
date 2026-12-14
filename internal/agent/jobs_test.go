@@ -114,7 +114,7 @@ func enrolledHarness(t *testing.T) (*harness, *jobServer) {
 	h.config.Server = server.URL
 	h.config.Token = ""
 	collect := func(context.Context) facts.Facts { return facts.Facts{Schema: 1, Hostname: "web-1"} }
-	h.config.Facts = collect
+	h.config.Facts = func(ctx context.Context, _ int) facts.Facts { return collect(ctx) }
 	if _, err := Enrol(context.Background(), Enrolment{
 		Server: server.URL, Token: token, Name: "web-1", StateDir: h.config.StateDir, Facts: collect, Now: h.config.Now,
 	}); err != nil {

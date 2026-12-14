@@ -30,6 +30,7 @@ type agentFlags struct {
 	publicKey  string
 	envFile    string
 	interval   time.Duration
+	heartbeat  time.Duration
 	retryAfter time.Duration
 	checkEvery time.Duration
 	fixDrift   bool
@@ -41,6 +42,7 @@ func (f *agentFlags) bind(command *cobra.Command) {
 	flags.StringVar(&f.publicKey, "public-key", "", "the server's signing key, as the web app shows it (default: pinned on first start)")
 	flags.StringVar(&f.envFile, "env-file", "", "a file of NAME=value lines: the playbooks' variables")
 	flags.DurationVar(&f.interval, "interval", 5*time.Minute, "how often to ask for a new version")
+	flags.DurationVar(&f.heartbeat, "heartbeat", agent.DefaultHeartbeat, "how often to check in with the platform (metrics ride on it)")
 	flags.DurationVar(&f.retryAfter, "retry-after", time.Hour, "when to run a failed version again")
 	flags.DurationVar(&f.checkEvery, "check-every", 0, "check for drift this often (default off)")
 	flags.BoolVar(&f.fixDrift, "fix-drift", false, "apply the version again when a check finds drift")
@@ -121,6 +123,7 @@ func agentRunCommand(a *app) *cobra.Command {
 				Token:      token,
 				Playbooks:  flags.playbooks,
 				Interval:   flags.interval,
+				Heartbeat:  flags.heartbeat,
 				RetryAfter: flags.retryAfter,
 				CheckEvery: flags.checkEvery,
 				FixDrift:   flags.fixDrift,
@@ -230,6 +233,7 @@ printed key id with the web app's.`,
 				PublicKey:  publicKey.text,
 				EnvFile:    flags.envFile,
 				Interval:   flags.interval,
+				Heartbeat:  flags.heartbeat,
 				RetryAfter: flags.retryAfter,
 				CheckEvery: flags.checkEvery,
 				FixDrift:   flags.fixDrift,

@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -47,21 +46,24 @@ type Service struct {
 	Name    string `json:"name"`
 	Active  bool   `json:"active"`
 	Enabled bool   `json:"enabled"`
+	Failed  *bool  `json:"failed,omitempty"`
 }
 
 type Facts struct {
-	Schema        int       `json:"schema"`
-	Hostname      string    `json:"hostname"`
-	OS            OS        `json:"os"`
-	Kernel        string    `json:"kernel"`
-	Arch          string    `json:"arch"`
-	CPUs          int       `json:"cpus"`
-	MemoryMB      int64     `json:"memory_mb"`
-	Disks         []Disk    `json:"disks"`
-	Packages      *Packages `json:"packages,omitempty"`
-	Services      []Service `json:"services"`
-	UptimeSeconds int64     `json:"uptime_seconds"`
-	CollectedAt   time.Time `json:"collected_at"`
+	Schema        int         `json:"schema"`
+	Hostname      string      `json:"hostname"`
+	OS            OS          `json:"os"`
+	Kernel        string      `json:"kernel"`
+	Arch          string      `json:"arch"`
+	CPUs          int         `json:"cpus"`
+	MemoryMB      int64       `json:"memory_mb"`
+	Disks         []Disk      `json:"disks"`
+	Packages      *Packages   `json:"packages,omitempty"`
+	Services      []Service   `json:"services"`
+	Listening     []Listening `json:"listening,omitempty"`
+	Users         []User      `json:"users,omitempty"`
+	UptimeSeconds int64       `json:"uptime_seconds"`
+	CollectedAt   time.Time   `json:"collected_at"`
 }
 
 func (f Facts) Hash() string {
@@ -102,26 +104,7 @@ func (s Source) read(path string) string {
 }
 
 func Collect(ctx context.Context, s Source) Facts {
-	hostname, _ := os.Hostname()
-	facts := Facts{
-		Schema:        1,
-		Hostname:      hostname,
-		OS:            ParseOSRelease(s.read("/etc/os-release")),
-		CPUs:          runtime.NumCPU(),
-		MemoryMB:      memoryMB(s.read("/proc/meminfo")),
-		Disks:         disks(s.read("/proc/mounts")),
-		Services:      []Service{},
-		UptimeSeconds: uptime(s.read("/proc/uptime")),
-		CollectedAt:   s.Now().UTC().Truncate(time.Second),
-	}
-	var name unix.Utsname
-	if unix.Uname(&name) == nil {
-		facts.Kernel = unix.ByteSliceToString(name.Release[:])
-		facts.Arch = unix.ByteSliceToString(name.Machine[:])
-	}
-	facts.Packages = packages(ctx, s)
-	facts.Services = services(ctx, s)
-	return facts
+	return NewCollector(s).Collect(ctx, 1)
 }
 
 func ParseOSRelease(text string) OS {
@@ -159,8 +142,8 @@ var realFilesystems = map[string]bool{
 	"vfat": true, "f2fs": true, "jfs": true, "reiserfs": true, "overlay": true,
 }
 
-func disks(mounts string) []Disk {
-	var found []Disk
+func Mounts(mounts string) []string {
+	var found []string
 	seen := map[string]bool{}
 	for _, line := range strings.Split(mounts, "\n") {
 		fields := strings.Fields(line)
@@ -170,14 +153,22 @@ func disks(mounts string) []Disk {
 		if info, err := os.Stat(fields[1]); err != nil || !info.IsDir() {
 			continue
 		}
+		seen[fields[0]] = true
+		found = append(found, fields[1])
+	}
+	return found
+}
+
+func disks(mounts string) []Disk {
+	var found []Disk
+	for _, mount := range Mounts(mounts) {
 		var stat unix.Statfs_t
-		if unix.Statfs(fields[1], &stat) != nil {
+		if unix.Statfs(mount, &stat) != nil {
 			continue
 		}
-		seen[fields[0]] = true
 		block := int64(stat.Bsize)
 		found = append(found, Disk{
-			Mount:  fields[1],
+			Mount:  mount,
 			SizeMB: int64(stat.Blocks) * block / (1 << 20),
 			FreeMB: int64(stat.Bavail) * block / (1 << 20),
 		})

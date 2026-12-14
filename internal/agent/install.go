@@ -27,6 +27,7 @@ type Install struct {
 	PublicKey  string
 	EnvFile    string
 	Interval   time.Duration
+	Heartbeat  time.Duration
 	RetryAfter time.Duration
 	CheckEvery time.Duration
 	FixDrift   bool
@@ -59,11 +60,19 @@ func quoteUnitArg(value string) string {
 	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`, `%`, `%%`, `$`, `$$`).Replace(value) + `"`
 }
 
+func (i Install) heartbeat() time.Duration {
+	if i.Heartbeat <= 0 {
+		return DefaultHeartbeat
+	}
+	return i.Heartbeat
+}
+
 func (i Install) unit(paths Paths, withEnv bool) string {
 	args := []string{installedAt, "agent", "run",
 		"--server", i.Server,
 		"--state-dir", paths.StateDir,
 		"--interval", i.Interval.String(),
+		"--heartbeat", i.heartbeat().String(),
 		"--retry-after", i.RetryAfter.String(),
 	}
 	if i.Insecure {
