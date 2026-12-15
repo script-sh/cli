@@ -141,6 +141,15 @@ func (s *Sampler) Take() {
 	}
 }
 
+func (s *Sampler) LastAt() time.Time {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if len(s.samples) == 0 {
+		return time.Time{}
+	}
+	return s.samples[len(s.samples)-1].At
+}
+
 func (s *Sampler) Run(ctx context.Context, every time.Duration) {
 	s.Take()
 	ticker := time.NewTicker(every)

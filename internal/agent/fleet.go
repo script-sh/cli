@@ -138,8 +138,9 @@ const (
 var capabilities = []string{"metrics", "inventory", "inspect", "reboot"}
 
 type heartbeatAnswer struct {
-	FactsSchema int  `json:"facts_schema"`
-	Scan        bool `json:"scan"`
+	FactsSchema int        `json:"facts_schema"`
+	Scan        bool       `json:"scan"`
+	LiveUntil   *time.Time `json:"live_until"`
 }
 
 func (a *Agent) Heartbeat(ctx context.Context) error {
@@ -200,6 +201,9 @@ func (a *Agent) Heartbeat(ctx context.Context) error {
 		var advertised heartbeatAnswer
 		if json.Unmarshal(answer, &advertised) == nil && advertised.FactsSchema > 0 {
 			a.factsSchema.Store(int32(advertised.FactsSchema))
+		}
+		if advertised.LiveUntil != nil {
+			a.extendLive(*advertised.LiveUntil)
 		}
 		if advertised.Scan {
 			a.scanUnsupported.Store(false)

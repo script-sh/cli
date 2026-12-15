@@ -149,6 +149,7 @@ func (a *Agent) nextJob(ctx context.Context, wait int) (time.Duration, error) {
 	}
 	switch resp.StatusCode {
 	case http.StatusNoContent:
+		a.noteLiveHeader(resp.Header.Get("X-Scriptsh-Live-Until"))
 		return 0, nil
 	case http.StatusOK:
 	case http.StatusNotFound:
