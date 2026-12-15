@@ -189,7 +189,10 @@ machine token per server, Windows and non-systemd init systems (`agent run` itse
   refused. A v1 signature never authorises a job without a version and a v2 one never a versioned job;
   the fixture `internal/minisign/testdata/job_v2.minisig` is made by the monolith's signer.
 - **Inspections** (`internal/inspect`, advertised as capability `inspect`): `top_processes` (two samples a
-  second apart), `process_tree`, `service_log`, `disk_usage`. Each decodes its own struct with
+  second apart), `process_tree`, `service_log`, `disk_usage`, `connections` (established TCP
+  sockets from `/proc/net/tcp` and `tcp6`, loopback left out, split by whether this machine listens on
+  the local port: `incoming` per peer and local port, `outgoing` per peer and remote port, plus the
+  listening ports; no process names, at most 200 entries each). Each decodes its own struct with
   `DisallowUnknownFields`; a unit name must start with a letter or digit (never an option) and runs
   `journalctl` with an argument list, never a shell; every journal line is redacted (secret-looking
   assignments, URL credentials, long tokens) and cut to 1 000 characters before it is sent; a disk walk

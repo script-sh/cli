@@ -222,3 +222,43 @@ func TestADiskWalkSumsEachDirectoryIntoItsAncestorsDownToTheAskedDepth(t *testin
 		t.Fatalf("the top does not include its children: %v", sizes)
 	}
 }
+
+func TestConnectionsSplitInboundFromOutboundBySocketsThisMachineListensOn(t *testing.T) {
+	root := t.TempDir()
+	header := "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+	write(t, root, "proc", "net", "tcp", header+
+		"   0: 00000000:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 1\n"+
+		"   1: 0100000A:1F90 6400000A:C350 01 00000000:00000000 00:00000000 00000000 0 0 2\n"+
+		"   2: 0100000A:1F90 6400000A:C351 01 00000000:00000000 00:00000000 00000000 0 0 3\n"+
+		"   3: 0100000A:D2F0 0A00000A:1538 01 00000000:00000000 00:00000000 00000000 0 0 4\n"+
+		"   4: 0100007F:D2F1 0100007F:1538 01 00000000:00000000 00:00000000 00000000 0 0 5\n"+
+		"   5: 0100000A:D2F2 0A00000A:1538 06 00000000:00000000 00:00000000 00000000 0 0 6\n")
+	write(t, root, "proc", "net", "tcp6", header+
+		"   0: 0000000000000000FFFF00000100000A:D2F3 0000000000000000FFFF00000A00000A:1538 01 00000000:00000000 00:00000000 00000000 0 0 7\n"+
+		"garbage line\n")
+
+	result, err := run(t, host(root), "connections", `{}`)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	incoming := result["incoming"].([]any)
+	if len(incoming) != 1 {
+		t.Fatalf("incoming %v", incoming)
+	}
+	only := incoming[0].(map[string]any)
+	if only["peer"] != "10.0.0.100" || only["port"] != float64(8080) || only["count"] != float64(2) {
+		t.Fatalf("two sockets from one peer to one listening port are one entry of two: %v", only)
+	}
+	outgoing := result["outgoing"].([]any)
+	if len(outgoing) != 1 {
+		t.Fatalf("outgoing %v", outgoing)
+	}
+	first := outgoing[0].(map[string]any)
+	if first["peer"] != "10.0.0.10" || first["port"] != float64(5432) || first["count"] != float64(2) {
+		t.Fatalf("a v4 and a mapped v6 connection to the same peer are one entry of two: %v", first)
+	}
+	if ports := result["listening"].([]any); len(ports) != 1 || ports[0] != float64(8080) {
+		t.Fatalf("listening %v", ports)
+	}
+}
