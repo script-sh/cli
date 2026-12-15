@@ -201,6 +201,19 @@ machine token per server, Windows and non-systemd init systems (`agent run` itse
   error. The agent acknowledges with `finish {exit_code: 0, rebooting: true}` first, reboots two seconds
   later and takes no job for ten minutes; the server finishes the job when it sees another boot id.
 
+## Live metrics
+
+While a page watches a machine, the server holds a window (`live_until`, five minutes, renewed by the
+page every minute). The agent learns of it three ways, whichever comes first: the heartbeat answer's
+`live_until`, the `X-Scriptsh-Live-Until` header of an empty job poll (the page's request wakes that
+poll at once, so the start does not wait for a heartbeat), and the answer to its own previous sample.
+Inside the window it takes a fresh sample and posts it to `POST /agent/live {metrics}` every two
+seconds, in the shape of the heartbeat's aggregate over exactly the two samples around the tick, so
+the rates are those of the last interval. The server's answer is the only authority: `live_until:
+null` (or a 401 or 404) ends the window at once, a later window extends it and never shortens it, and
+a lost answer ends it by the clock. A 429 or a network error skips a tick. The sampler's ring keeps
+serving the 30-second heartbeat meanwhile; nothing here changes its cadence.
+
 ## Running here, short ids (`.plans/BATCH_2026-11-27.md` step 2+3)
 
 `scriptsh run <id>` is now the main way to run a playbook: one command that fetches, verifies, runs

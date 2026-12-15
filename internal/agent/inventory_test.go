@@ -18,11 +18,19 @@ import (
 
 type inventoryServer struct {
 	fleetServer
-	mu2    sync.Mutex
-	status int
-	retry  int
-	posts  []inventoryPost
-	scan   bool
+	mu2       sync.Mutex
+	status    int
+	retry     int
+	posts     []inventoryPost
+	scan      bool
+	watched   string
+	liveStop  int
+	livePosts []liveBody
+}
+
+type liveBody struct {
+	bearer  string
+	metrics map[string]any
 }
 
 type inventoryPost struct {
@@ -50,7 +58,24 @@ func (s *inventoryServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Retry-After", strconv.Itoa(s.retry))
 		}
 		w.WriteHeader(s.status)
+	case "/api/v1/agent/live":
+		s.mu2.Lock()
+		defer s.mu2.Unlock()
+		var body struct {
+			Metrics map[string]any `json:"metrics"`
+		}
+		json.NewDecoder(r.Body).Decode(&body)
+		s.livePosts = append(s.livePosts, liveBody{bearer: r.Header.Get("Authorization"), metrics: body.Metrics})
+		if len(s.livePosts) >= s.liveStop {
+			io.WriteString(w, `{"live_until": null, "interval_seconds": null}`)
+			return
+		}
+		io.WriteString(w, `{"live_until": "`+s.watched+`", "interval_seconds": 2}`)
 	case "/api/v1/agent/heartbeat":
+		if s.watched != "" {
+			io.WriteString(w, `{"facts_schema": 2, "scan": false, "live_until": "`+s.watched+`", "live_interval_seconds": 2}`)
+			return
+		}
 		if s.scan {
 			io.WriteString(w, `{"facts_schema": 2, "scan": true, "live_until": null, "live_interval_seconds": null}`)
 			return
@@ -68,6 +93,7 @@ func enrolledAgent(t *testing.T, server *inventoryServer) (*Agent, func()) {
 	running := httptest.NewServer(server)
 	t.Cleanup(running.Close)
 	h.config.Server = running.URL
+	h.config.LiveEvery = 10 * time.Millisecond
 	h.config.Facts = func(_ context.Context, schema int) facts.Facts {
 		return facts.Facts{Schema: schema, Hostname: "web-1", CollectedAt: h.clock}
 	}

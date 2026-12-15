@@ -60,6 +60,7 @@ type Config struct {
 	Inspect    func(context.Context, string, json.RawMessage) ([]byte, error)
 	Reboot     func() error
 	CanReboot  func() bool
+	LiveEvery  time.Duration
 }
 
 type Agent struct {
@@ -77,6 +78,8 @@ type Agent struct {
 	scanUnsupported atomic.Bool
 	metricsSentAt   time.Time
 	rebootHold      atomic.Int64
+	liveUntil       atomic.Int64
+	liveWake        chan struct{}
 }
 
 var playbookID = regexp.MustCompile(`^[0-9a-fA-F-]{36}$`)
@@ -125,10 +128,13 @@ func Open(ctx context.Context, config Config) (*Agent, func(), error) {
 	if config.CanReboot == nil {
 		config.CanReboot = systemCanReboot
 	}
+	if config.LiveEvery <= 0 {
+		config.LiveEvery = defaultLiveEvery
+	}
 	if config.Boot == nil {
 		config.Boot = metrics.System().Boot
 	}
-	agent := &Agent{config: config, store: store{dir: config.StateDir}, scanNow: make(chan struct{}, 1)}
+	agent := &Agent{config: config, store: store{dir: config.StateDir}, scanNow: make(chan struct{}, 1), liveWake: make(chan struct{}, 1)}
 	release, err := agent.store.lock()
 	if err != nil {
 		return nil, nil, err
@@ -322,6 +328,11 @@ func (a *Agent) Loop(ctx context.Context) {
 		go func() {
 			defer wait.Done()
 			a.scanLoop(ctx)
+		}()
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			a.liveLoop(ctx)
 		}()
 	}
 	for _, id := range a.config.Playbooks {
