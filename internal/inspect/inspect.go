@@ -25,10 +25,11 @@ var table = map[string]inspection{
 	"process_tree":  processTree,
 	"service_log":   serviceLog,
 	"disk_usage":    diskUsage,
+	"connections":   connections,
 }
 
 func Names() []string {
-	return []string{"disk_usage", "process_tree", "service_log", "top_processes"}
+	return []string{"connections", "disk_usage", "process_tree", "service_log", "top_processes"}
 }
 
 func Run(ctx context.Context, host Host, name string, params json.RawMessage) ([]byte, error) {
