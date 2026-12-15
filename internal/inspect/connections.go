@@ -14,6 +14,7 @@ import (
 )
 
 const (
+	maxAddresses   = 16
 	maxPeers       = 200
 	stateEstablish = "01"
 	stateListen    = "0A"
@@ -26,6 +27,7 @@ type peerCount struct {
 }
 
 type connectionsResult struct {
+	Addresses []string    `json:"addresses"`
 	Listening []int       `json:"listening"`
 	Outgoing  []peerCount `json:"outgoing"`
 	Incoming  []peerCount `json:"incoming"`
@@ -51,6 +53,20 @@ func connections(_ context.Context, host Host, params json.RawMessage) (any, err
 			listening[item.localPort] = true
 		}
 	}
+	own := map[string]bool{}
+	for _, item := range sockets {
+		if !item.local.IsLoopback() && !item.local.IsUnspecified() {
+			own[item.local.String()] = true
+		}
+	}
+	addresses := make([]string, 0, len(own))
+	for text := range own {
+		addresses = append(addresses, text)
+	}
+	sort.Strings(addresses)
+	if len(addresses) > maxAddresses {
+		addresses = addresses[:maxAddresses]
+	}
 	outgoing := map[string]*peerCount{}
 	incoming := map[string]*peerCount{}
 	for _, item := range sockets {
@@ -68,7 +84,7 @@ func connections(_ context.Context, host Host, params json.RawMessage) (any, err
 		ports = append(ports, port)
 	}
 	sort.Ints(ports)
-	return connectionsResult{Listening: ports, Outgoing: ranked(outgoing), Incoming: ranked(incoming)}, nil
+	return connectionsResult{Addresses: addresses, Listening: ports, Outgoing: ranked(outgoing), Incoming: ranked(incoming)}, nil
 }
 
 func add(into map[string]*peerCount, peer string, port int) {

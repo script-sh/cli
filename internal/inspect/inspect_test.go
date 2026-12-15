@@ -258,6 +258,9 @@ func TestConnectionsSplitInboundFromOutboundBySocketsThisMachineListensOn(t *tes
 	if first["peer"] != "10.0.0.10" || first["port"] != float64(5432) || first["count"] != float64(2) {
 		t.Fatalf("a v4 and a mapped v6 connection to the same peer are one entry of two: %v", first)
 	}
+	if own := result["addresses"].([]any); len(own) != 1 || own[0] != "10.0.0.1" {
+		t.Fatalf("a machine's addresses are the non-loopback local ends of its sockets: %v", own)
+	}
 	if ports := result["listening"].([]any); len(ports) != 1 || ports[0] != float64(8080) {
 		t.Fatalf("listening %v", ports)
 	}

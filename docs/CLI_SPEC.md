@@ -192,7 +192,7 @@ machine token per server, Windows and non-systemd init systems (`agent run` itse
   second apart), `process_tree`, `service_log`, `disk_usage`, `connections` (established TCP
   sockets from `/proc/net/tcp` and `tcp6`, loopback left out, split by whether this machine listens on
   the local port: `incoming` per peer and local port, `outgoing` per peer and remote port, plus the
-  listening ports; no process names, at most 200 entries each). Each decodes its own struct with
+  listening ports and the machine's own `addresses` (the non-loopback local ends of its sockets); no process names, at most 200 entries each). Each decodes its own struct with
   `DisallowUnknownFields`; a unit name must start with a letter or digit (never an option) and runs
   `journalctl` with an argument list, never a shell; every journal line is redacted (secret-looking
   assignments, URL credentials, long tokens) and cut to 1 000 characters before it is sent; a disk walk
