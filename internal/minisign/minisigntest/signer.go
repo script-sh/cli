@@ -75,6 +75,21 @@ type Job struct {
 	NotAfter int64
 }
 
+type VersionlessJob struct {
+	Job      string
+	Machine  string
+	Kind     string
+	Params   string
+	NotAfter int64
+}
+
+func (s Signer) SignVersionless(job VersionlessJob) string {
+	sum := sha256.Sum256([]byte(job.Params))
+	line := fmt.Sprintf("script.sh-job 2 job=%s machine=%s kind=%s version= params_sha256=%s not_after=%d key=%s",
+		job.Job, job.Machine, job.Kind, hex.EncodeToString(sum[:]), job.NotAfter, s.KeyID())
+	return s.Sign([]byte(line), line)
+}
+
 func (s Signer) SignJob(job Job) string {
 	line := fmt.Sprintf("script.sh-job 1 job=%s machine=%s kind=%s version=%s not_after=%d key=%s",
 		job.Job, job.Machine, job.Kind, job.Version, job.NotAfter, s.KeyID())

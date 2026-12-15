@@ -135,7 +135,7 @@ const (
 	protocolVersion  = 2
 )
 
-var capabilities = []string{"metrics", "inventory"}
+var capabilities = []string{"metrics", "inventory", "inspect", "reboot"}
 
 type heartbeatAnswer struct {
 	FactsSchema int  `json:"facts_schema"`

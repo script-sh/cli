@@ -181,6 +181,26 @@ Out of scope for the agent: pushing playbook versions from the server (following
 `304` is cheap; jobs are the long poll), rolling updates across a fleet, a per-host identity other than one
 machine token per server, Windows and non-systemd init systems (`agent run` itself works anywhere).
 
+### Jobs without a version: inspect and reboot (`script-sh/monolith` `MACHINE_INSIGHT_PLAN.md` 2.2, 11.2)
+
+- **Two signatures.** `apply` and `check` are verified as before (`script.sh-job 1`). `inspect` and
+  `reboot` need `script.sh-job 2 ... version= params_sha256=...`: the claim carries `params` as a string,
+  the agent checks `sha256(string)` against the signed hash and only then parses it, with unknown fields
+  refused. A v1 signature never authorises a job without a version and a v2 one never a versioned job;
+  the fixture `internal/minisign/testdata/job_v2.minisig` is made by the monolith's signer.
+- **Inspections** (`internal/inspect`, advertised as capability `inspect`): `top_processes` (two samples a
+  second apart), `process_tree`, `service_log`, `disk_usage`. Each decodes its own struct with
+  `DisallowUnknownFields`; a unit name must start with a letter or digit (never an option) and runs
+  `journalctl` with an argument list, never a shell; every journal line is redacted (secret-looking
+  assignments, URL credentials, long tokens) and cut to 1 000 characters before it is sent; a disk walk
+  refuses relative, unclean and `..` paths and pseudo filesystems (`/proc`, `/sys`), does not cross devices
+  and stops after 20 s. The result is at most 256 KiB and goes back as `finish {exit_code: 0, result}`.
+  Not built yet: `listening_now`, `connections`, `boot_analysis`, `package_files` (an unknown name is
+  finished with an error), and the live loop.
+- **Reboot** (capability `reboot`): needs root and `systemctl` or `reboot`, else the job finishes with an
+  error. The agent acknowledges with `finish {exit_code: 0, rebooting: true}` first, reboots two seconds
+  later and takes no job for ten minutes; the server finishes the job when it sees another boot id.
+
 ## Running here, short ids (`.plans/BATCH_2026-11-27.md` step 2+3)
 
 `scriptsh run <id>` is now the main way to run a playbook: one command that fetches, verifies, runs

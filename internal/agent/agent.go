@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -56,6 +57,9 @@ type Config struct {
 	Inventory  func(context.Context) inventory.Document
 	ScanRoots  []string
 	ScanDelay  time.Duration
+	Inspect    func(context.Context, string, json.RawMessage) ([]byte, error)
+	Reboot     func() error
+	CanReboot  func() bool
 }
 
 type Agent struct {
@@ -72,6 +76,7 @@ type Agent struct {
 	scanNow         chan struct{}
 	scanUnsupported atomic.Bool
 	metricsSentAt   time.Time
+	rebootHold      atomic.Int64
 }
 
 var playbookID = regexp.MustCompile(`^[0-9a-fA-F-]{36}$`)
@@ -110,6 +115,15 @@ func Open(ctx context.Context, config Config) (*Agent, func(), error) {
 	}
 	if config.ScanDelay <= 0 {
 		config.ScanDelay = defaultScanIn
+	}
+	if config.Inspect == nil {
+		config.Inspect = systemInspect
+	}
+	if config.Reboot == nil {
+		config.Reboot = systemReboot
+	}
+	if config.CanReboot == nil {
+		config.CanReboot = systemCanReboot
 	}
 	if config.Boot == nil {
 		config.Boot = metrics.System().Boot

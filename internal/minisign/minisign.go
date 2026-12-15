@@ -60,6 +60,8 @@ type JobSignature struct {
 	Kind     string
 	Version  string
 	NotAfter int64
+	// ParamsSHA256 is set for a job without a version (inspect, reboot); Version is then empty.
+	ParamsSHA256 string
 }
 
 const (
@@ -71,6 +73,8 @@ const (
 var (
 	scriptPattern = regexp.MustCompile(`^script\.sh 2 playbook=` + uuid + ` version=` + uuid + ` number=` + positive +
 		` sha256=([0-9a-f]{64}) compiler=` + positive + ` key=` + keyID + `$`)
+	jobPatternV2 = regexp.MustCompile(`^script\.sh-job 2 job=` + uuid + ` machine=` + uuid +
+		` kind=(inspect|reboot) version= params_sha256=([0-9a-f]{64}) not_after=([1-9][0-9]{0,18}) key=` + keyID + `$`)
 	jobPattern = regexp.MustCompile(`^script\.sh-job 1 job=` + uuid + ` machine=` + uuid +
 		` kind=(apply|check) version=` + uuid + ` not_after=([1-9][0-9]{0,18}) key=` + keyID + `$`)
 )
@@ -108,6 +112,9 @@ func VerifyJob(key PublicKey, signatureText string) (JobSignature, error) {
 	if err != nil {
 		return JobSignature{}, err
 	}
+	if match := jobPatternV2.FindStringSubmatch(trusted); match != nil {
+		return versionless(key, match, trusted)
+	}
 	match := jobPattern.FindStringSubmatch(trusted)
 	if match == nil {
 		return JobSignature{}, fmt.Errorf("unexpected job signature %q", trusted)
@@ -120,6 +127,19 @@ func VerifyJob(key PublicKey, signatureText string) (JobSignature, error) {
 		return JobSignature{}, fmt.Errorf("unexpected job signature %q", trusted)
 	}
 	return JobSignature{Job: match[1], Machine: match[2], Kind: match[3], Version: match[4], NotAfter: notAfter}, nil
+}
+
+func versionless(key PublicKey, match []string, trusted string) (JobSignature, error) {
+	if match[6] != key.IDString() {
+		return JobSignature{}, fmt.Errorf("the job signature names key %s, and it is by %s", match[6], key.IDString())
+	}
+	notAfter, err := strconv.ParseInt(match[5], 10, 64)
+	if err != nil {
+		return JobSignature{}, fmt.Errorf("unexpected job signature %q", trusted)
+	}
+	return JobSignature{
+		Job: match[1], Machine: match[2], Kind: match[3], ParamsSHA256: match[4], NotAfter: notAfter,
+	}, nil
 }
 
 func open(key PublicKey, message []byte, signatureText string) (string, error) {

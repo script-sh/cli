@@ -1,6 +1,8 @@
 package minisign
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"strings"
 	"testing"
@@ -91,5 +93,26 @@ func TestAJobSignatureVerifiesAndIsNoScriptSignature(t *testing.T) {
 				t.Fatal("accepted")
 			}
 		})
+	}
+}
+
+func TestAVersionlessJobSignatureMadeByTheServerBindsTheHashOfItsParams(t *testing.T) {
+	pinned := key(t, "key_v2.pub")
+	job := fixture(t, "job_v2.minisig")
+
+	signed, err := VerifyJob(pinned, job)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte(`{"inspection":"top_processes","limit":5}`))
+	if signed.Kind != "inspect" || signed.Version != "" || signed.ParamsSHA256 != hex.EncodeToString(sum[:]) {
+		t.Fatalf("%+v", signed)
+	}
+	if _, err := VerifyJob(key(t, "key.pub"), job); err == nil {
+		t.Fatal("accepted under another key")
+	}
+	if _, err := VerifyJob(pinned, alterComment(job, "kind=inspect", "kind=reboot")); err == nil {
+		t.Fatal("accepted an altered kind")
 	}
 }
