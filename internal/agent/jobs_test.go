@@ -24,9 +24,13 @@ const (
 )
 
 type queuedJob struct {
-	id     string
-	kind   string
-	tamper func(*minisigntest.Job)
+	id          string
+	kind        string
+	tamper      func(*minisigntest.Job)
+	versionless bool
+	params      string
+	sentParams  string
+	asVersioned bool
 }
 
 type jobServer struct {
@@ -69,6 +73,23 @@ func (j *jobServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		next := j.queue[0]
 		j.queue = j.queue[1:]
+		if next.versionless {
+			signature := j.inner.signer.SignVersionless(minisigntest.VersionlessJob{
+				Job: next.id, Machine: machineID, Kind: next.kind, Params: next.params, NotAfter: j.notAfter,
+			})
+			if next.asVersioned {
+				signature = j.inner.signer.SignJob(minisigntest.Job{
+					Job: next.id, Machine: machineID, Kind: next.kind, Version: jobVersion, NotAfter: j.notAfter,
+				})
+			}
+			sent := next.params
+			if next.sentParams != "" {
+				sent = next.sentParams
+			}
+			fmt.Fprintf(w, `{"job": {"id": %q, "kind": %q, "version_id": null, "playbook_id": null, "params": %q}, "lease": %q, "job_signature": %q}`,
+				next.id, next.kind, sent, lease, signature)
+			return
+		}
 		signed := minisigntest.Job{Job: next.id, Machine: machineID, Kind: next.kind, Version: jobVersion, NotAfter: j.notAfter}
 		signature := ""
 		if next.tamper != nil {

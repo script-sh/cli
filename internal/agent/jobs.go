@@ -49,6 +49,7 @@ type claimedJob struct {
 		ID        string `json:"id"`
 		Kind      string `json:"kind"`
 		VersionID string `json:"version_id"`
+		Params    string `json:"params"`
 	} `json:"job"`
 	Lease     string `json:"lease"`
 	Signature string `json:"job_signature"`
@@ -89,6 +90,14 @@ func (a *Agent) jobLoop(ctx context.Context) {
 	announced := false
 	backoff := jobBackoffFirst
 	for ctx.Err() == nil {
+		if held := a.heldForReboot(); held > 0 {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(min(held, jobWaitSeconds*time.Second)):
+			}
+			continue
+		}
 		pause, err := a.nextJob(ctx, jobWaitSeconds)
 		var down unreachable
 		if errors.As(err, &down) {
@@ -172,6 +181,9 @@ func (a *Agent) runJob(ctx context.Context, claimed *claimedJob) error {
 	if job.Kind == "apply" {
 		defer a.requestScan()
 	}
+	if job.Kind == "inspect" || job.Kind == "reboot" {
+		return a.runVersionless(ctx, claimed)
+	}
 	a.logf(label, "%s version %s", job.Kind, job.VersionID)
 	if job.Kind != "apply" && job.Kind != "check" {
 		a.logf(label, "not run: this agent does not know the job kind %q", job.Kind)
@@ -225,6 +237,8 @@ func (a *Agent) verifyJob(claimed *claimedJob) error {
 	a.saving.Unlock()
 	job := claimed.Job
 	switch {
+	case signed.ParamsSHA256 != "":
+		return errors.New("the job is signed as one without a version, and this one has one")
 	case signed.Job != job.ID:
 		return fmt.Errorf("the job's signature is for job %s", signed.Job)
 	case signed.Machine != machine:
@@ -374,12 +388,22 @@ func (a *Agent) sendProgress(ctx context.Context, claimed *claimedJob, steps []r
 func (a *Agent) finishJob(
 	ctx context.Context, claimed *claimedJob, code *int, failure string, steps []runreport.Step, logPath string,
 ) error {
+	return a.finishWith(ctx, claimed, code, failure, steps, logPath, nil)
+}
+
+func (a *Agent) finishWith(
+	ctx context.Context, claimed *claimedJob, code *int, failure string, steps []runreport.Step, logPath string,
+	extra map[string]any,
+) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finishTimeout)
 	defer cancel()
 	if steps == nil {
 		steps = []runreport.Step{}
 	}
 	body := map[string]any{"lease": claimed.Lease, "steps": steps}
+	for key, value := range extra {
+		body[key] = value
+	}
 	if code != nil {
 		body["exit_code"] = *code
 	} else {
